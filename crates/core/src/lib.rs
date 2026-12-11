@@ -9,6 +9,7 @@ pub mod gpui_tokio;
 pub mod key_storage;
 pub mod keybindings;
 pub mod layout;
+pub mod mem_trace;
 pub mod popup_window;
 pub mod settings;
 pub mod storage;

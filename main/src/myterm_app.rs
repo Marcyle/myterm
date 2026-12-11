@@ -165,13 +165,17 @@ pub(crate) fn log_file_appender(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 pub fn init(cx: &mut App) {
+    one_core::mem_trace::log("init.start");
     gpui_component::init(cx);
+    one_core::mem_trace::log("gpui_component.init");
     setting_tab::init_settings(cx);
     one_core::init(cx);
+    one_core::mem_trace::log("one_core.init");
     terminal_view::init(cx);
     crate::home_tab::init(cx);
     cx.bind_keys(init_keybindings(cx));
     init_action_handlers(cx);
+    one_core::mem_trace::log("init_handlers.done");
 
     // 注册内置等宽字体族（JetBrains Mono、Maple Mono 的多个字重）
     let mut font_bytes = Vec::new();
@@ -200,6 +204,7 @@ pub fn init(cx: &mut App) {
             tracing::info!("Successfully loaded embedded monospace font families");
         }
     }
+    one_core::mem_trace::log("fonts.loaded");
 
     let mut registry = TabContentRegistry::new();
     registry.register_fn("Terminal".into(), |_state, window, cx| {
@@ -614,6 +619,8 @@ fn split_active_terminal_pane(
 
 impl Render for MyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 首帧渲染完成后记录一次内存（之后每帧都会走这里，不重复记录）。
+        one_core::mem_trace::log_once("first_render");
         let sheet_layer = Root::render_sheet_layer(window, cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
         let notification_layer = Root::render_notification_layer(window, cx);

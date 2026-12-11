@@ -65,12 +65,15 @@ fn install_panic_hook() {
 fn main() {
     install_panic_hook();
 
+    one_core::mem_trace::log("boot");
+
     let app = Application::new()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed);
 
     app.run(move |cx| {
         myterm_app::init(cx);
+        one_core::mem_trace::log("app_init.done");
 
         let mut window_size = size(px(1600.0), px(1200.0));
         if let Some(display) = cx.primary_display() {
@@ -100,7 +103,9 @@ fn main() {
             cx.open_window(options, |window, cx| {
                 window.activate_window();
                 app_init::init_window_systems(window, cx);
+                one_core::mem_trace::log("window.systems");
                 let view = cx.new(|cx| MyApp::new(window, cx));
+                one_core::mem_trace::log("myapp.new");
                 cx.new(|cx| Root::new(view, window, cx))
             })?;
 
