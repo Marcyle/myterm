@@ -40,6 +40,7 @@ pub mod action_id {
     pub const TERMINAL_INCREASE_FONT: &str = "terminal.increase_font";
     pub const TERMINAL_DECREASE_FONT: &str = "terminal.decrease_font";
     pub const TERMINAL_RESET_FONT: &str = "terminal.reset_font";
+    pub const TERMINAL_BATCH_EXECUTE: &str = "terminal.batch_execute";
 }
 
 pub fn shortcuts_for(cx: &App, action_id: &str, defaults: &[&str]) -> Vec<String> {

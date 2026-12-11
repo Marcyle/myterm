@@ -114,6 +114,8 @@ pub enum TerminalSidebarEvent {
     ThemeChanged(TerminalTheme),
     /// 粘贴命令到终端输入区（不自动回车）
     ExecuteCommand(String),
+    /// 打开批量执行面板
+    OpenBatchExecute,
     /// 光标闪烁变更
     CursorBlinkChanged(bool),
     /// 高危命令确认开关
@@ -269,6 +271,9 @@ impl TerminalSidebar {
                 }
                 quick_command_panel::QuickCommandPanelEvent::ExecuteCommand(cmd) => {
                     cx.emit(TerminalSidebarEvent::ExecuteCommand(cmd.clone()));
+                }
+                quick_command_panel::QuickCommandPanelEvent::OpenBatchExecute => {
+                    cx.emit(TerminalSidebarEvent::OpenBatchExecute);
                 }
             },
         );

@@ -35,7 +35,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::addon::{
     AddonManager, CustomHighlightAddon, SearchAddon, TerminalAddonFrameContext,
@@ -92,6 +92,7 @@ actions!(
         IncreaseFont,
         DecreaseFont,
         ResetFont,
+        BatchExecute,
     ]
 );
 
@@ -203,6 +204,10 @@ const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "cmd-g";
 #[cfg(not(target_os = "macos"))]
 const TERMINAL_SEARCH_BACKWARD_SHORTCUT: &str = "ctrl-shift-g";
 const TERMINAL_TOGGLE_VI_MODE_SHORTCUT: &str = "f7";
+#[cfg(target_os = "macos")]
+const TERMINAL_BATCH_EXECUTE_SHORTCUT: &str = "cmd-shift-e";
+#[cfg(not(target_os = "macos"))]
+const TERMINAL_BATCH_EXECUTE_SHORTCUT: &str = "ctrl-shift-e";
 
 const DEFAULT_CELL_WIDTH: Pixels = px(8.0);
 const TERMINAL_RESET_FONT_SIZE: f32 = 15.0;
@@ -606,7 +611,7 @@ const COMMAND_QUEUE_QUIET_DELAY: Duration = Duration::from_millis(300);
 /// 以换行符分隔命令，但会把行尾带反斜杠（`\`）的续行与其下一行合并为
 /// 一条完整命令，避免 shell 把续行命令当成多条独立输入。
 /// 仅当包含多条有效命令时返回 Some，否则返回 None。
-fn split_batch_commands(text: &str) -> Option<Vec<String>> {
+pub(crate) fn split_batch_commands(text: &str) -> Option<Vec<String>> {
     if multiline_non_empty_line_count(text) <= 1 {
         return None;
     }
@@ -830,6 +835,8 @@ enum ResizingPanel {
 
 pub fn init(cx: &mut App) {
     crate::settings::init_settings(cx);
+    crate::session_registry::init(cx);
+    crate::batch::init(cx);
     cx.bind_keys(init_keybindings(cx));
     register_panel(cx, "Terminal", |_, panel_state, _, window, cx| {
         let data = match &panel_state.info {
@@ -962,6 +969,11 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
                 ResetFont,
                 &[terminal_platform_shortcut("cmd-0", "ctrl-0")]
             ),
+            (
+                TERMINAL_BATCH_EXECUTE,
+                BatchExecute,
+                &[TERMINAL_BATCH_EXECUTE_SHORTCUT]
+            ),
         ]
     )
 }
@@ -1015,6 +1027,11 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
                 TERMINAL_RESET_FONT,
                 ResetFont,
                 &[terminal_platform_shortcut("cmd-0", "ctrl-0")]
+            ),
+            (
+                TERMINAL_BATCH_EXECUTE,
+                BatchExecute,
+                &[TERMINAL_BATCH_EXECUTE_SHORTCUT]
             ),
         ]
     )
@@ -1167,6 +1184,22 @@ pub struct TerminalView {
     command_queue_fallback_timer: Option<gpui::Task<()>>,
     /// 批量命令队列定时器代号：每次发送/输出都会自增，使旧定时器失效
     command_queue_epoch: u64,
+
+    // ====== 批量执行（跨会话） ======
+    /// 正在驱动本终端的批量执行任务编号，Some 表示队列由批量面板驱动
+    batch_job_id: Option<u64>,
+    /// 批量执行开始时的输出锚点，用于事后截取输出
+    batch_anchor: Option<terminal::terminal::TextAnchor>,
+    /// 批量执行开始时间
+    batch_started_at: Option<Instant>,
+    /// 无 shell integration 时的完成哨兵（`echo <marker>_DONE` 已写入）
+    batch_marker: Option<String>,
+    /// 哨兵检查节流（避免每个输出事件都扫描 grid）
+    batch_marker_check_at: Option<Instant>,
+    /// 最近一条命令的退出码（from OSC 133;D）
+    last_exit_code: Option<i32>,
+    /// 所属分屏区域（「当前标签页」范围筛选用）
+    owning_pane_area: Option<WeakEntity<crate::pane_area::TerminalPaneArea>>,
 
     // ====== cd 目录补全 ======
     /// `cd` 目录补全的独立 SFTP 连接
@@ -1718,8 +1751,17 @@ impl TerminalView {
             jms_context: jms_context_for_view,
             koko_params: None,
             jms_reconnect_in_flight: false,
+            batch_job_id: None,
+            batch_anchor: None,
+            batch_started_at: None,
+            batch_marker: None,
+            batch_marker_check_at: None,
+            last_exit_code: None,
+            owning_pane_area: None,
         };
         this.apply_settings_snapshot(&initial_settings, window, cx);
+        crate::session_registry::register_session(cx);
+        one_core::mem_trace::log("terminal_view.created");
         this
     }
 
@@ -1784,6 +1826,10 @@ impl TerminalView {
             TerminalSidebarEvent::ExecuteCommand(command) => {
                 // 仅粘贴命令，不自动回车执行，降低误操作风险
                 self.paste_text(command, window, cx);
+            }
+            TerminalSidebarEvent::OpenBatchExecute => {
+                let pane_area = self.owning_pane_area.clone();
+                crate::batch_panel::open_batch_panel(pane_area, window, cx);
             }
             TerminalSidebarEvent::CursorBlinkChanged(enabled) => {
                 let enabled = *enabled;
@@ -2468,16 +2514,22 @@ impl TerminalView {
                 self.local_command_running = true;
                 self.shell_integration_detected = true;
             }
+            TerminalModelEvent::CommandFinished { exit_code } => {
+                self.local_command_running = false;
+                self.last_exit_code = Some(*exit_code);
+            }
             TerminalModelEvent::ChildExit(_) => {
                 self.shell_prompt_input_active = false;
                 self.local_command_running = false;
                 self.clear_command_queue();
+                // 子进程已退出：让批量执行结案，不用等超时
+                self.finish_batch_if_needed(cx);
             }
             _ => {}
         }
 
         if should_advance_command_queue(event) {
-            self.on_shell_prompt_ready(window, cx);
+            self.on_shell_prompt_ready(Some(window), cx);
         }
 
         if should_reset_history_prompt_for_terminal_event(event) {
@@ -2499,6 +2551,10 @@ impl TerminalView {
                     && self.command_queue_fallback_timer.is_some()
                 {
                     self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
+                }
+                // 批量执行：无 shell integration 时靠哨兵行判定完成
+                if self.batch_marker.is_some() {
+                    self.check_batch_marker(cx);
                 }
                 cx.notify();
             }
@@ -2533,6 +2589,10 @@ impl TerminalView {
                     sidebar.set_file_manager_initial_dir(path.clone(), cx);
                     sidebar.sync_file_manager_path(path, cx);
                 });
+            }
+            TerminalModelEvent::CommandFinished { exit_code } => {
+                self.last_exit_code = Some(*exit_code);
+                cx.notify();
             }
             TerminalModelEvent::Zmodem(event) => {
                 self.handle_zmodem_event(event, window, cx);
@@ -3883,7 +3943,7 @@ impl TerminalView {
                 );
                 self.command_queue.extend(commands);
             } else {
-                self.start_command_queue(commands, window, cx);
+                self.start_command_queue(commands, Some(window), cx);
             }
             self.focus_terminal(window, cx);
             return;
@@ -3975,7 +4035,18 @@ impl TerminalView {
         }
 
         if self.command_queue.is_empty() {
-            self.command_queue_active = false;
+            // 最后一条已发出：批量执行还要等「命令真正跑完」才算完成。
+            if self.batch_job_id.is_some() {
+                if self.shell_integration_detected || self.batch_marker.is_some() {
+                    // 等下一个 InputStart（OSC 133;B）或哨兵命中
+                    self.command_queue_active = false;
+                } else {
+                    // 两者都没有：退化为输出静默判定（保底）
+                    self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
+                }
+            } else {
+                self.command_queue_active = false;
+            }
             return;
         }
 
@@ -3993,14 +4064,24 @@ impl TerminalView {
     }
 
     /// shell prompt 就绪时触发队列下一条命令
-    fn on_shell_prompt_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_shell_prompt_ready(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         // 收到 OSC 133 事件后取消 fallback 定时器，改由事件驱动
         self.command_queue_fallback_timer.take();
         if self.command_queue_active && !self.command_queue.is_empty() {
             self.execute_next_queued_command(cx);
-            self.focus_terminal(window, cx);
+            // 批量执行（BatchExecute）不抢焦点，避免把用户正在看的 pane 顶掉
+            if self.batch_job_id.is_none() {
+                if let Some(window) = window.as_deref_mut() {
+                    self.focus_terminal(window, cx);
+                }
+            }
         } else {
             self.command_queue_active = false;
+            self.finish_batch_if_needed(cx);
         }
     }
 
@@ -4008,7 +4089,7 @@ impl TerminalView {
     fn start_command_queue(
         &mut self,
         commands: Vec<String>,
-        window: &mut Window,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.clear_command_queue();
@@ -4026,7 +4107,11 @@ impl TerminalView {
         if self.shell_prompt_input_active {
             // shell 已经处于可输入状态，直接发送第一条
             self.execute_next_queued_command(cx);
-            self.focus_terminal(window, cx);
+            if self.batch_job_id.is_none() {
+                if let Some(window) = window.as_deref_mut() {
+                    self.focus_terminal(window, cx);
+                }
+            }
         } else if !self.shell_integration_detected {
             // 未检测到 shell integration：短暂等待后开始，之后按输出静默推进
             self.arm_command_queue_timer(COMMAND_QUEUE_FIRST_DELAY, cx);
@@ -4039,6 +4124,236 @@ impl TerminalView {
         self.command_queue.clear();
         self.command_queue_active = false;
         self.bump_command_queue_epoch();
+    }
+
+    // ====== 批量执行（跨会话） ======
+
+    /// 设置所属分屏区域（「当前标签页」范围筛选用）。
+    pub fn set_owning_pane_area(&mut self, area: WeakEntity<crate::pane_area::TerminalPaneArea>) {
+        self.owning_pane_area = Some(area);
+    }
+
+    /// 所属分屏区域。
+    pub fn owning_pane_area(&self) -> Option<WeakEntity<crate::pane_area::TerminalPaneArea>> {
+        self.owning_pane_area.clone()
+    }
+
+    /// 会话元信息快照（批量执行面板展示用）。
+    pub fn session_meta(
+        &self,
+        entity_id: EntityId,
+        cx: &App,
+    ) -> crate::session_registry::SessionMeta {
+        let terminal = self.terminal.read(cx);
+        crate::session_registry::SessionMeta {
+            entity_id,
+            title: <TerminalView as TabContent>::title(self, cx),
+            kind: terminal.connection_kind(),
+            connection_id: terminal.connection_id(),
+            state: terminal.connection_state().clone(),
+            cwd: terminal.current_working_dir().map(str::to_string),
+            pane_index: self.pane_index,
+            alt_screen: terminal.is_alt_screen(),
+            busy: self.command_queue_active || self.local_command_running,
+            shell_integration: self.shell_integration_detected,
+            group: self.owning_pane_area.as_ref().map(|weak| weak.entity_id()),
+        }
+    }
+
+    /// 本终端当前是否有命令队列/命令在跑。
+    pub fn is_busy(&self) -> bool {
+        self.command_queue_active || self.local_command_running
+    }
+
+    /// 是否由批量执行驱动。
+    pub fn is_batch_running(&self) -> bool {
+        self.batch_job_id.is_some()
+    }
+
+    /// 命令文本是否命中高危规则（批量执行发送前统一确认用）。
+    pub fn matches_high_risk_command(&self, text: &str) -> bool {
+        self.confirm_high_risk_command && self.contains_high_risk_command(text)
+    }
+
+    /// 批量执行：把命令列表塞进队列，按 shell 能力逐条推进。
+    ///
+    /// 不抢焦点、不弹确认（确认由调用方统一完成），完成时发出
+    /// [`TerminalViewEvent::BatchQueueFinished`]。
+    pub fn batch_run_commands(
+        &mut self,
+        job_id: u64,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        self.last_exit_code = None;
+        self.batch_anchor = Some(self.terminal.read(cx).text_anchor());
+        self.batch_started_at = Some(Instant::now());
+        self.batch_job_id = Some(job_id);
+
+        if self.command_queue_active {
+            tracing::info!(
+                target: "terminal.batch",
+                job = job_id,
+                appended = commands.len(),
+                "批量执行：追加到正在执行的队列"
+            );
+            self.command_queue.extend(commands);
+        } else if self.shell_integration_detected {
+            tracing::info!(
+                target: "terminal.batch",
+                job = job_id,
+                total = commands.len(),
+                "批量执行：开始执行（OSC 133 驱动）"
+            );
+            self.start_command_queue(commands, None, cx);
+        } else {
+            self.write_batch_script_with_marker(job_id, &commands, cx);
+        }
+        cx.notify();
+    }
+
+    /// 批量执行：把命令文本写进终端输入区（不自动回车，不弹确认）。
+    ///
+    /// 高危确认由批量面板统一做一次，避免逐台弹窗。
+    pub fn batch_paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        self.apply_inline_input_to_history_prompt(text, cx);
+        self.write_to_pty(text.as_bytes().to_vec(), cx);
+        cx.notify();
+    }
+
+    /// 无 shell integration 的会话：把命令链 + 完成哨兵一次性写入 PTY。
+    ///
+    /// 并发场景下没有 OSC 133 就无法知道「命令何时结束」，只能靠 shell 回写
+    /// 一行唯一哨兵。`echo` 在 sh/bash/zsh/dash/PowerShell/cmd 下都能用，因此不
+    /// 需要区分 shell 类型；代价是拿不到退出码（由上层标为未知）。
+    fn write_batch_script_with_marker(
+        &mut self,
+        job_id: u64,
+        commands: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let prefix = format!("__MTB_{}_", job_id);
+        let mut script = String::new();
+        for (index, command) in commands.iter().enumerate() {
+            script.push_str(&command.replace('\n', "\r"));
+            script.push_str(&format!("\recho {prefix}{index}\r"));
+        }
+        script.push_str(&format!("echo {prefix}DONE\r"));
+
+        tracing::info!(
+            target: "terminal.batch",
+            job = job_id,
+            commands = commands.len(),
+            "批量执行：无 shell integration，写入哨兵链"
+        );
+
+        self.command_queue_active = false;
+        self.batch_marker = Some(format!("{prefix}DONE"));
+        self.batch_marker_check_at = None;
+        self.write_to_pty(script.into_bytes(), cx);
+    }
+
+    /// 检查输出里是否已经出现完成哨兵。
+    fn check_batch_marker(&mut self, cx: &mut Context<Self>) {
+        let Some(marker) = self.batch_marker.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(last) = self.batch_marker_check_at {
+            if now.duration_since(last) < Duration::from_millis(200) {
+                return;
+            }
+        }
+        self.batch_marker_check_at = Some(now);
+
+        if self.terminal.read(cx).has_recent_line(&marker, 80) {
+            tracing::info!(
+                target: "terminal.batch",
+                marker = %marker,
+                "批量执行：哨兵命中，判定命令已结束"
+            );
+            self.batch_marker = None;
+            self.batch_marker_check_at = None;
+            self.finish_batch_if_needed(cx);
+        }
+    }
+
+    /// 取消批量执行：清空队列并向前台进程发 Ctrl-C。
+    pub fn batch_cancel(&mut self, cx: &mut Context<Self>) {
+        self.clear_command_queue();
+        self.batch_anchor = None;
+        self.batch_started_at = None;
+        self.batch_marker = None;
+        self.batch_marker_check_at = None;
+        self.write_to_pty(vec![0x03], cx);
+        if let Some(job_id) = self.batch_job_id.take() {
+            tracing::info!(target: "terminal.batch", job = job_id, "批量执行：已取消");
+            cx.emit(TerminalViewEvent::BatchQueueFinished { job_id });
+        }
+        cx.notify();
+    }
+
+    /// 取走本轮批量执行的输出与退出码（取走后锚点清空）。
+    pub fn batch_take_result(
+        &mut self,
+        max_lines: usize,
+        cx: &App,
+    ) -> (
+        terminal::terminal::CapturedText,
+        Option<i32>,
+        Duration,
+    ) {
+        let took = self
+            .batch_started_at
+            .take()
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        let exit_code = self.last_exit_code.take();
+        let captured = match self.batch_anchor.take() {
+            Some(anchor) => {
+                let mut captured = self.terminal.read(cx).text_since(anchor, max_lines);
+                // 去掉哨兵脚本的回显行，只留下真正的命令输出
+                if captured.text.contains("__MTB_") {
+                    let line_count = captured
+                        .text
+                        .lines()
+                        .filter(|line| !line.contains("__MTB_"))
+                        .count();
+                    let filtered: String = captured
+                        .text
+                        .lines()
+                        .filter(|line| !line.contains("__MTB_"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    captured.text = filtered;
+                    captured.lines = line_count;
+                }
+                captured
+            }
+            None => terminal::terminal::CapturedText::default(),
+        };
+        (captured, exit_code, took)
+    }
+
+    /// 队列跑完时向批量控制器报一次完成事件。
+    fn finish_batch_if_needed(&mut self, cx: &mut Context<Self>) {
+        if let Some(job_id) = self.batch_job_id.take() {
+            self.command_queue_active = false;
+            self.batch_marker = None;
+            self.batch_marker_check_at = None;
+            tracing::info!(
+                target: "terminal.batch",
+                job = job_id,
+                "批量执行：队列已跑完"
+            );
+            cx.emit(TerminalViewEvent::BatchQueueFinished { job_id });
+        }
     }
 
     /// 排一个延时任务：到点且期间没有新输出、也没有被其他路径抢先发送时，发下一条。
@@ -4054,10 +4369,15 @@ impl TerminalView {
                     // 期间有新的输出，或已被 OSC 133 推进
                     return;
                 }
-                if !this.command_queue_active || this.command_queue.is_empty() {
+                if !this.command_queue.is_empty() {
+                    if this.command_queue_active {
+                        this.execute_next_queued_command(cx);
+                    }
                     return;
                 }
-                this.execute_next_queued_command(cx);
+                // 队列已空：无 shell integration 的会话靠输出静默判定最后一条命令跑完
+                this.command_queue_active = false;
+                this.finish_batch_if_needed(cx);
             });
         });
         self.command_queue_fallback_timer = Some(task);
@@ -4174,6 +4494,16 @@ impl TerminalView {
             terminal.select_all();
         });
         cx.notify();
+    }
+
+    fn open_batch_execute(
+        &mut self,
+        _: &BatchExecute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_area = self.owning_pane_area.clone();
+        crate::batch_panel::open_batch_panel(pane_area, window, cx);
     }
 
     fn clear_screen(&mut self, _: &ClearScreen, window: &mut Window, cx: &mut Context<Self>) {
@@ -5339,6 +5669,8 @@ pub enum TerminalViewEvent {
     Focused,
     /// 终端 pane 已从 Dock 布局中永久移除
     Closed,
+    /// 批量执行命令队列已跑完（成功/失败/取消均会触发）
+    BatchQueueFinished { job_id: u64 },
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -5622,6 +5954,7 @@ impl Render for TerminalView {
                     .on_action(cx.listener(Self::increase_font))
                     .on_action(cx.listener(Self::decrease_font))
                     .on_action(cx.listener(Self::reset_font))
+                    .on_action(cx.listener(Self::open_batch_execute))
                     .on_key_down(cx.listener(Self::handle_key_event))
                     .flex_1()
                     .relative()

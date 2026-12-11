@@ -139,6 +139,11 @@ impl TerminalPaneArea {
         });
 
         let mut terminals = HashMap::new();
+        // 记录所属分屏区域，批量执行的「当前标签页」范围靠它分组
+        let pane_area = cx.entity().downgrade();
+        let _ = terminal
+            .downgrade()
+            .update(cx, |view, _| view.set_owning_pane_area(pane_area));
         terminals.insert(terminal_id, terminal);
         let mut subscriptions = HashMap::new();
         subscriptions.insert(terminal_id, vec![terminal_subscription, title_subscription]);
@@ -161,8 +166,11 @@ impl TerminalPaneArea {
         &mut self,
         terminal: Entity<TerminalView>,
         subscriptions: Vec<Subscription>,
+        cx: &mut Context<Self>,
     ) {
         let terminal_id = terminal.entity_id();
+        let pane_area = cx.entity().downgrade();
+        let _ = terminal.downgrade().update(cx, |view, _| view.set_owning_pane_area(pane_area));
         self.terminals.insert(terminal_id, terminal);
         self.active_terminal = Some(terminal_id);
         self._subscriptions.insert(terminal_id, subscriptions);
@@ -407,6 +415,7 @@ impl TerminalPaneArea {
         self.register_terminal(
             terminal.clone(),
             vec![terminal_subscription, title_subscription],
+            cx,
         );
     }
 
@@ -450,6 +459,8 @@ impl TerminalPaneArea {
                     cx.emit(TerminalViewEvent::RequestSplitPane(request.clone()));
                 }
             }
+            // 批量执行完成事件由全局 BatchRunner 直接订阅，分屏层不处理
+            TerminalViewEvent::BatchQueueFinished { .. } => {}
         }
     }
 

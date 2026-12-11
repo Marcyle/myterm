@@ -862,6 +862,101 @@ QuickCommand:
     zh-CN: 删除
     zh-HK: 刪除
 
+# 批量执行
+Batch:
+  title:
+    en: Batch execute
+    zh-CN: 批量执行
+    zh-HK: 批量執行
+  scope_current_tab:
+    en: Current tab
+    zh-CN: 当前标签页
+    zh-HK: 當前標籤頁
+  scope_all:
+    en: All sessions
+    zh-CN: 全部会话
+    zh-HK: 全部會話
+  targets:
+    en: Targets
+    zh-CN: 目标
+    zh-HK: 目標
+  command:
+    en: Commands (one per line)
+    zh-CN: 命令（每行一条）
+    zh-HK: 命令（每行一條）
+  placeholder:
+    en: Type commands, one per line
+    zh-CN: 输入命令，每行一条
+    zh-HK: 輸入命令，每行一條
+  execute:
+    en: Execute
+    zh-CN: 执行
+    zh-HK: 執行
+  paste_only:
+    en: Paste only
+    zh-CN: 仅粘贴
+    zh-HK: 僅貼上
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+    zh-HK: 取消
+  progress:
+    en: "%{finished}/%{total} done · %{commands} command(s)"
+    zh-CN: "已完成 %{finished}/%{total} 台 · %{commands} 条命令"
+    zh-HK: "已完成 %{finished}/%{total} 台 · %{commands} 條命令"
+  started:
+    en: Started on %{count} session(s)
+    zh-CN: 已在 %{count} 台会话上开始执行
+    zh-HK: 已在 %{count} 台會話上開始執行
+  cancelled:
+    en: Batch job cancelled
+    zh-CN: 批量任务已取消
+    zh-HK: 批量任務已取消
+  pasted:
+    en: Pasted to %{count} session(s)
+    zh-CN: 已粘贴到 %{count} 台会话
+    zh-HK: 已貼上到 %{count} 台會話
+  empty_command:
+    en: Command is empty
+    zh-CN: 命令为空
+    zh-HK: 命令為空
+  empty_targets:
+    en: Select at least one target
+    zh-CN: 请至少选择一个目标
+    zh-HK: 請至少選擇一個目標
+  no_targets:
+    en: No live terminal sessions
+    zh-CN: 当前没有可用终端会话
+    zh-HK: 目前沒有可用終端會話
+  skip_alt_screen:
+    en: Skipped (full-screen app)
+    zh-CN: 已跳过（全屏程序）
+    zh-HK: 已跳過（全螢幕程式）
+  skip_disconnected:
+    en: Skipped (disconnected)
+    zh-CN: 已跳过（未连接）
+    zh-HK: 已跳過（未連接）
+  high_risk_title:
+    en: High-risk command
+    zh-CN: 高危命令
+    zh-HK: 高危命令
+  high_risk_message:
+    en: This command matches high-risk rules and will run on %{count} session(s). Continue?
+    zh-CN: 该命令命中高危规则，将在 %{count} 台会话上执行，是否继续？
+    zh-HK: 該命令命中高危規則，將在 %{count} 台會話上執行，是否繼續？
+  open_tooltip:
+    en: Batch execute
+    zh-CN: 批量执行
+    zh-HK: 批量執行
+  confirm_title:
+    en: Confirm batch execute
+    zh-CN: 确认批量执行
+    zh-HK: 確認批量執行
+  confirm_message:
+    en: Run these commands on %{count} session(s)?
+    zh-CN: 将在 %{count} 台会话上执行以下命令，确认继续？
+    zh-HK: 將在 %{count} 台會話上執行以下命令，確認繼續？
+
 # 串口连接
 Serial:
   new:

@@ -56,6 +56,24 @@ use ssh::{
 };
 pub use ssh::{PtyConfig, SshConnectConfig};
 
+/// 文本捕获锚点，见 [`Terminal::text_anchor`]。
+#[derive(Clone, Copy, Debug)]
+pub struct TextAnchor {
+    /// 绝对行号：历史行数 + 光标所在行（0 为可见区顶部）
+    pub abs_row: i32,
+}
+
+/// [`Terminal::text_since`] 的返回结果。
+#[derive(Clone, Debug, Default)]
+pub struct CapturedText {
+    /// 截取到的文本
+    pub text: String,
+    /// 文本行数
+    pub lines: usize,
+    /// 是否因超过行数上限而截断尾部
+    pub truncated: bool,
+}
+
 /// Terminal 发出的事件，供 TerminalView 订阅
 #[derive(Debug, Clone)]
 pub enum TerminalModelEvent {
@@ -69,6 +87,10 @@ pub enum TerminalModelEvent {
     InputStart,
     /// shell 命令开始执行（OSC 133;C）
     CommandStart,
+    /// shell 命令执行完毕（OSC 133;D），携带退出码
+    ///
+    /// 批量执行（BatchExecute）依赖该事件判断目标是否执行完成。
+    CommandFinished { exit_code: i32 },
     /// 终端标题已更改
     TitleChanged(String),
     /// 终端响铃
@@ -1695,6 +1717,7 @@ impl Terminal {
                 if let Some(last) = self.session_history.back_mut() {
                     last.exit_code = Some(exit_code);
                 }
+                cx.emit(TerminalModelEvent::CommandFinished { exit_code });
             }
             TerminalEvent::CommandRecorded(command) => {
                 self.record_history_entry(&command, cx);
@@ -2048,6 +2071,112 @@ impl Terminal {
     /// 获取选中的文本
     pub fn selection_text(&self) -> Option<String> {
         self.term.lock().selection_to_string()
+    }
+
+    // ========== 文本捕获（批量执行） ==========
+
+    /// 记录当前输出位置，供 [`Terminal::text_since`] 之后截取增量文本。
+    ///
+    /// 记录的绝对行号 = 历史行数 + 光标所在行（0 表示可见区顶部），
+    /// 因此后续即使发生滚动，也能换算回当前 grid 坐标。
+    pub fn text_anchor(&self) -> TextAnchor {
+        let term = self.term.lock();
+        TextAnchor {
+            abs_row: term.history_size() as i32 + term.grid().cursor.point.line.0,
+        }
+    }
+
+    /// 截取自 `anchor` 记录位置到屏幕末尾的文本，最多 `max_lines` 行。
+    ///
+    /// 通过临时选区提取文本，读取结束后恢复用户原有选区，不干扰用户的选择操作。
+    /// `truncated` 为 true 表示行数超过 `max_lines`、尾部被截掉。
+    pub fn text_since(&self, anchor: TextAnchor, max_lines: usize) -> CapturedText {
+        let max_lines = max_lines.max(1);
+        let mut term = self.term.lock();
+        let history = term.history_size() as i32;
+        let screen_lines = term.screen_lines() as i32;
+        let columns = term.columns();
+
+        let mut start = anchor.abs_row - history;
+        if start < -history {
+            // 锚点所在行已被滚出 scrollback，从最旧一行开始取。
+            start = -history;
+        }
+        let mut end = screen_lines - 1;
+        let mut truncated = false;
+
+        if start > end || columns == 0 {
+            return CapturedText {
+                text: String::new(),
+                lines: 0,
+                truncated: false,
+            };
+        }
+
+        if (end - start + 1) as usize > max_lines {
+            end = start + max_lines as i32 - 1;
+            truncated = true;
+        }
+
+        let saved_selection = term.selection.take();
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            AlacPoint::new(Line(start), Column(0)),
+            Side::Left,
+        ));
+        if let Some(selection) = &mut term.selection {
+            selection.update(
+                AlacPoint::new(Line(end), Column(columns.saturating_sub(1))),
+                Side::Right,
+            );
+        }
+        let text = term.selection_to_string().unwrap_or_default();
+        term.selection = saved_selection;
+
+        let lines = text.lines().count();
+        CapturedText {
+            text,
+            lines,
+            truncated,
+        }
+    }
+
+    /// 是否处于备用屏幕（vim/less/htop 之类全屏程序）
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// 最近的可见区域里是否存在“整行内容等于 `expected`”的行（忽略首尾空白）。
+    ///
+    /// 用于批量执行的完成哨兵判定。不能用子串匹配：哨兵命令本身会被 PTY
+    /// 回显成 `echo __MTB_x__DONE`，里面也包含哨兵文本，只有命令真正的输出行
+    /// 才是“只有哨兵”这一行。
+    pub fn has_recent_line(&self, expected: &str, max_lines: usize) -> bool {
+        if expected.is_empty() {
+            return false;
+        }
+        let expected = expected.trim();
+        let term = self.term.lock();
+        let history = term.history_size() as i32;
+        let screen_lines = term.screen_lines() as i32;
+        let columns = term.columns();
+        if columns == 0 {
+            return false;
+        }
+
+        let start = (screen_lines - max_lines as i32).max(-history).max(0);
+        let mut line = String::with_capacity(columns);
+        for index in start..screen_lines {
+            line.clear();
+            let row = &term.grid()[Line(index)];
+            for column in 0..columns {
+                line.push(row[Column(column)].c);
+            }
+            if line.trim() == expected {
+                return true;
+            }
+        }
+        false
     }
 
     /// 清除选择
@@ -2549,6 +2678,112 @@ mod tests {
         assert_eq!(terminal.current_working_dir(), None);
         assert_eq!(terminal.child_exited(), None);
     }
+
+    /// 构造一个不连后端的 Terminal，供需要真实 grid 的测试使用。
+    fn test_terminal_for_grid(cols: usize, rows: usize) -> Terminal {
+        let (event_tx, _event_rx) = unbounded_channel();
+        let (term, event_proxy, _colors) =
+            Terminal::create_term(cols, rows, event_tx.clone(), 100);
+        Terminal {
+            term,
+            backend: None,
+            title: String::new(),
+            running_agent: None,
+            shell_integration_active: false,
+            current_working_dir: None,
+            child_exited: None,
+            connection_state: ConnectionState::Connected,
+            cols,
+            rows,
+            scrollback_history: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+            ssh_config: None,
+            ssh_session_manager: None,
+            ssh_mfa_responder: None,
+            event_tx: Some(event_tx),
+            event_proxy: Some(event_proxy),
+            connection_id: None,
+            connection_name: None,
+            init_commands: None,
+            session_history: VecDeque::new(),
+            persisted_history: std::sync::Arc::new(Vec::new()),
+            connection_generation: 1,
+            koko_connect_cancel: None,
+            connection_kind: TerminalConnectionKind::Local,
+        }
+    }
+
+    #[test]
+    fn text_since_captures_output_written_after_the_anchor() {
+        let terminal = test_terminal_for_grid(40, 6);
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+        processor.advance(&mut *terminal.term.lock(), b"$ ");
+
+        let anchor = terminal.text_anchor();
+        processor.advance(
+            &mut *terminal.term.lock(),
+            b"echo hi\r\nhi\r\n$ ",
+        );
+
+        let captured = terminal.text_since(anchor, 20);
+        assert!(
+            captured.text.contains("echo hi"),
+            "应捕获锚点之后的输出，实际: {:?}",
+            captured.text
+        );
+        assert!(!captured.truncated);
+
+        // 行数上限生效时标记截断
+        let limited = terminal.text_since(anchor, 1);
+        assert!(limited.truncated, "超过行数上限应标记为截断");
+    }
+
+    #[test]
+    fn has_recent_line_ignores_echoed_command_line() {
+        let terminal = test_terminal_for_grid(40, 6);
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+
+        assert!(!terminal.has_recent_line("__MTB_1_DONE", 10));
+
+        // PTY 回显的命令行里包含哨兵文本，但不是“整行只有哨兵”，不能误判
+        processor.advance(&mut *terminal.term.lock(), b"echo __MTB_1_DONE\r\n");
+        assert!(!terminal.has_recent_line("__MTB_1_DONE", 10));
+
+        // 命令真正的输出行才命中
+        processor.advance(&mut *terminal.term.lock(), b"__MTB_1_DONE\r\n");
+        assert!(terminal.has_recent_line("__MTB_1_DONE", 10));
+        assert!(!terminal.has_recent_line("__MTB_2_DONE", 10));
+    }
+
+    #[test]
+    fn text_since_restores_previous_selection() {
+        use alacritty_terminal::index::{Column, Line, Point as AlacPoint, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+
+        let terminal = test_terminal_for_grid(40, 6);
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+        processor.advance(&mut *terminal.term.lock(), b"hello");
+
+        {
+            let mut term = terminal.term.lock();
+            term.selection = Some(Selection::new(
+                SelectionType::Simple,
+                AlacPoint::new(Line(0), Column(0)),
+                Side::Left,
+            ));
+        }
+
+        let anchor = terminal.text_anchor();
+        processor.advance(&mut *terminal.term.lock(), b" world");
+        let _ = terminal.text_since(anchor, 10);
+
+        let term = terminal.term.lock();
+        assert!(
+            term.selection.is_some(),
+            "捕获文本后应恢复用户原有选区"
+        );
+    }
 }
 
 impl Drop for Terminal {
@@ -2575,3 +2810,4 @@ impl Dimensions for TermDimensions {
         self.cols
     }
 }
+

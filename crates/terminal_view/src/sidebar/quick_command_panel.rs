@@ -31,6 +31,8 @@ pub enum QuickCommandPanelEvent {
     Close,
     /// 粘贴命令到终端输入区（不自动回车）
     ExecuteCommand(String),
+    /// 打开批量执行面板
+    OpenBatchExecute,
 }
 
 /// 快捷命令面板组件
@@ -365,6 +367,16 @@ impl QuickCommandPanel {
             .child(
                 h_flex()
                     .gap_1()
+                    .child(
+                        Button::new("open-batch-execute")
+                            .icon(IconName::Play)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(t!("Batch.open_tooltip").to_string())
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                cx.emit(QuickCommandPanelEvent::OpenBatchExecute);
+                            })),
+                    )
                     .child(
                         Button::new("add-command")
                             .icon(IconName::Plus)
