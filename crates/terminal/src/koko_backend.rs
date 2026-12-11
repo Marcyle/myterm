@@ -228,6 +228,23 @@ impl KokoBackend {
                             break;
                         }
                     }
+                    // 半截 ZMODEM 帧头超时放行：交互输入里的 `*` 不能被无限期扣住
+                    _ = tokio::time::sleep(crate::zmodem::PARTIAL_HOLD_TIMEOUT),
+                        if !zmodem_scanner.hold().is_empty() =>
+                    {
+                        let Some(stale) = zmodem_scanner
+                            .hold()
+                            .take_stale(crate::zmodem::PARTIAL_HOLD_TIMEOUT) else {
+                            continue;
+                        };
+                        tracing::debug!(
+                            target: "terminal.zmodem",
+                            bytes = ?stale,
+                            "暂缓的 ZMODEM 半截帧头超时，按普通输出放行"
+                        );
+                        processor.advance(&mut *term.lock(), &stale);
+                        let _ = notify_tx.try_send(());
+                    }
                 }
             }
 

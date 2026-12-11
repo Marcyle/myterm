@@ -3,7 +3,7 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{ClipboardType, Term};
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite, Options as PtyOptions};
-use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb, StdSyncHandler};
 use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::zmodem::{ZmodemScanner, ZmodemState};
@@ -304,7 +305,47 @@ pub struct LocalPtyBackend {
     event_proxy: GpuiEventProxy,
     /// ZMODEM 会话状态；传输期间用户输入会转为取消请求
     zmodem: Arc<ZmodemState>,
+    /// 暂缓字节放行线程的停止标志
+    hold_stop: Arc<AtomicBool>,
     _event_loop_handle: JoinHandle<()>,
+    _hold_flusher: JoinHandle<()>,
+}
+
+/// 周期性把「超时仍未配对的 ZMODEM 半截帧头」送进终端 parser。
+///
+/// 交互输入里的 `*` 和帧头前缀 `**` 长得一样，ZMODEM 扫描器必须扣住才能在分片时正确识别
+/// 帧头；但扣住的内容需要一个定时器放行，否则会拖到下一批输出才显示。
+fn spawn_hold_flusher(
+    hold: crate::zmodem::ZmodemHold,
+    term: Arc<FairMutex<Term<GpuiEventProxy>>>,
+    event_proxy: GpuiEventProxy,
+    stop: std::sync::Weak<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("zmodem-hold-flusher".to_string())
+        .spawn(move || {
+            let mut processor: Processor<StdSyncHandler> = Processor::new();
+            loop {
+                thread::sleep(Duration::from_millis(20));
+                // 后端已释放或已 shutdown：退出，避免空转持有 Term。
+                let Some(stop) = stop.upgrade() else { break };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                drop(stop);
+                let Some(bytes) = hold.take_stale(crate::zmodem::PARTIAL_HOLD_TIMEOUT) else {
+                    continue;
+                };
+                tracing::debug!(
+                    target: "terminal.zmodem",
+                    bytes = ?bytes,
+                    "暂缓的 ZMODEM 半截帧头超时，按普通输出放行"
+                );
+                processor.advance(&mut *term.lock(), &bytes);
+                event_proxy.send_event(AlacTermEvent::Wakeup);
+            }
+        })
+        .expect("spawn zmodem hold flusher")
 }
 
 impl LocalPtyBackend {
@@ -349,6 +390,15 @@ impl LocalPtyBackend {
         let zmodem = ZmodemState::new(write_fn, emit_fn, crate::zmodem::default_download_dir());
         let zmodem_for_thread = zmodem.clone();
 
+        // 半截帧头暂缓区：PTY reader 写入，定时线程负责超时放行。
+        let zmodem_hold = crate::zmodem::ZmodemHold::default();
+        let hold_for_reader = zmodem_hold.clone();
+        let hold_for_flusher = zmodem_hold.clone();
+        let term_for_flusher = term.clone();
+        let event_proxy_for_flusher = event_proxy.clone();
+        let hold_stop = Arc::new(AtomicBool::new(false));
+        let hold_stop_for_flusher = Arc::downgrade(&hold_stop);
+
         // Windows 上 CreateProcessW 启动 WindowsApps 应用（如 PowerShell 7）时，
         // 可能同步派发 Windows 消息并触发 GPUI 窗口过程重入。若在 UI 事件处理中
         // 直接调用 tty::new，重入的 frame callback 会尝试再次借用 AppCell，导致
@@ -366,7 +416,7 @@ impl LocalPtyBackend {
                         inner: std::ptr::null_mut(),
                         pending: Vec::new(),
                         scratch: vec![0u8; 64 * 1024],
-                        scanner: ZmodemScanner::new(),
+                        scanner: ZmodemScanner::with_hold(hold_for_reader),
                         state: zmodem_for_thread,
                     },
                 };
@@ -391,12 +441,20 @@ impl LocalPtyBackend {
         let handle = thread::spawn(move || {
             let _ = event_loop.spawn().join();
         });
+        let hold_flusher = spawn_hold_flusher(
+            hold_for_flusher,
+            term_for_flusher,
+            event_proxy_for_flusher,
+            hold_stop_for_flusher,
+        );
 
         Ok(Self {
             event_loop_sender,
             event_proxy,
             zmodem,
+            hold_stop,
             _event_loop_handle: handle,
+            _hold_flusher: hold_flusher,
         })
     }
 
@@ -443,6 +501,7 @@ impl LocalPtyBackend {
     }
 
     pub fn shutdown(&self) {
+        self.hold_stop.store(true, Ordering::Relaxed);
         let _ = self.event_loop_sender.send(Msg::Shutdown);
     }
 }

@@ -8,6 +8,9 @@
 //! - 数据通路（本地 PTY reader / SSH recv 循环 / Koko recv 循环）持有一个
 //!   [`ZmodemScanner`]，每批字节先 `scan` 再交给 alacritty 的 parser；
 //! - 通过 [`ZmodemState`] 向协议线程回写字节（写回 PTY / SSH channel）；
+//! - 帧头前缀可能在一次读取中被截断，因此扫描器会暂缓结尾的 `*` / `**` / `**`+ZDLE；
+//!   这类字节必须由定时器在 [`PARTIAL_HOLD_TIMEOUT`] 后放行（见 [`ZmodemHold`]），
+//!   否则交互输入里的单个 `*` 会一直等到下一个字符才显示；
 //! - 协议线程把进度、完成、失败等事件通过事件回调投递给 UI。
 
 use std::collections::VecDeque;
@@ -329,16 +332,91 @@ impl fmt::Debug for ZmodemState {
     }
 }
 
+/// 暂缓字节的默认存活时间：超过该时长仍等不到后续字节，就按普通输出放行。
+///
+/// 交互输入（比如单独输入一个 `*`）在数据通路侧看起来和半个 ZMODEM 帧头一模一样
+/// （帧头是 `**` + ZDLE），没有超时兜底就会被无限期扣住，表现为
+/// 「星号要等下一个字符才显示」。
+pub const PARTIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(60);
+
+#[derive(Default)]
+struct HoldState {
+    /// 可能是半个帧头、暂缓交给终端渲染的字节。
+    bytes: Vec<u8>,
+    /// 开始暂缓的时间点；`None` 表示当前没有暂缓内容。
+    since: Option<Instant>,
+}
+
+/// 暂缓字节的共享句柄。
+///
+/// 数据通路（PTY reader / SSH recv / Koko recv）写入，上层定时器
+/// （GPUI 终端 ticker 或后端事件循环）用 [`ZmodemHold::take_stale`] 把超时未配对的
+/// 字节取走并送进终端 parser，避免扣住正常输出。
+#[derive(Clone, Default)]
+pub struct ZmodemHold {
+    inner: Arc<Mutex<HoldState>>,
+}
+
+impl ZmodemHold {
+    /// 当前是否有暂缓字节。
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|state| state.bytes.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// 取走超过 `timeout` 仍未等到后续字节的暂缓内容；没有暂缓或尚未超时返回 `None`。
+    pub fn take_stale(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let mut state = self.inner.lock().ok()?;
+        if state.bytes.is_empty() {
+            return None;
+        }
+        let since = state.since?;
+        if since.elapsed() < timeout {
+            return None;
+        }
+        state.since = None;
+        Some(std::mem::take(&mut state.bytes))
+    }
+
+    fn take(&self) -> Vec<u8> {
+        match self.inner.lock() {
+            Ok(mut state) => {
+                state.since = None;
+                std::mem::take(&mut state.bytes)
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn store(&self, bytes: Vec<u8>) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.since = if bytes.is_empty() { None } else { Some(Instant::now()) };
+            state.bytes = bytes;
+        }
+    }
+}
+
 /// 数据通路侧的 ZMODEM 探测/截流器。
 #[derive(Default)]
 pub struct ZmodemScanner {
-    /// 可能是半个帧头、暂缓交给终端渲染的字节。
-    tail: Vec<u8>,
+    hold: ZmodemHold,
 }
 
 impl ZmodemScanner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 用外部共享的暂缓句柄构造，便于上层定时器放行超时字节。
+    pub fn with_hold(hold: ZmodemHold) -> Self {
+        Self { hold }
+    }
+
+    /// 暂缓句柄；上层可克隆一份交给定时器。
+    pub fn hold(&self) -> ZmodemHold {
+        self.hold.clone()
     }
 
     /// 扫描一批终端输出，返回应交给终端渲染的字节。
@@ -355,11 +433,11 @@ impl ZmodemScanner {
         }
 
         // 快速路径：没有 `*` 就不可能命中帧头，直接放行（正常输出占绝大多数）。
-        if self.tail.is_empty() && !chunk.contains(&b'*') {
+        if self.hold.is_empty() && !chunk.contains(&b'*') {
             return chunk.to_vec();
         }
 
-        let mut data = std::mem::take(&mut self.tail);
+        let mut data = self.hold.take();
         data.extend_from_slice(chunk);
 
         match locate_start(&data) {
@@ -381,13 +459,15 @@ impl ZmodemScanner {
                 }
             }
             Locate::HoldFrom(pos) => {
-                self.tail = data.split_off(pos);
+                let tail = data.split_off(pos);
+                self.hold.store(tail);
                 data
             }
             Locate::Pass => {
                 let keep = partial_prefix_len(&data);
                 if keep > 0 {
-                    self.tail = data.split_off(data.len() - keep);
+                    let tail = data.split_off(data.len() - keep);
+                    self.hold.store(tail);
                 }
                 data
             }
@@ -396,7 +476,7 @@ impl ZmodemScanner {
 
     /// 连接结束时取出暂缓的字节，避免内容丢失。
     pub fn flush(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.tail)
+        self.hold.take()
     }
 }
 
@@ -1360,6 +1440,28 @@ mod tests {
         assert_eq!(out, b"abc");
         let out = scanner.scan(&state, b"x");
         assert_eq!(out, b"*x");
+    }
+
+    #[test]
+    fn stale_partial_prefix_is_released_by_timeout() {
+        let (state, _, _) = state_for_test();
+        let mut scanner = ZmodemScanner::new();
+
+        // 单个 `*` 和帧头前缀长得一样，先扣住
+        let out = scanner.scan(&state, b"abc*");
+        assert_eq!(out, b"abc");
+        assert!(!scanner.hold().is_empty());
+
+        // 未超时：继续扣住，等下一批字节判断
+        assert_eq!(scanner.hold().take_stale(Duration::from_secs(5)), None);
+
+        // 超时后必须交给上层放行，否则交互输入里的 `*` 要等到下一个字符才显示
+        std::thread::sleep(PARTIAL_HOLD_TIMEOUT + Duration::from_millis(20));
+        assert_eq!(
+            scanner.hold().take_stale(PARTIAL_HOLD_TIMEOUT),
+            Some(b"*".to_vec())
+        );
+        assert!(scanner.hold().is_empty());
     }
 
     #[test]
