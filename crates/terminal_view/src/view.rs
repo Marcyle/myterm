@@ -606,6 +606,56 @@ const COMMAND_QUEUE_FIRST_DELAY: Duration = Duration::from_millis(150);
 /// 批量命令队列：上一条命令输出静默多久后发送下一条。
 const COMMAND_QUEUE_QUIET_DELAY: Duration = Duration::from_millis(300);
 
+/// 只有远端 readline 宣告 bracketed paste 时才使用 control sequence framing。
+fn paste_wire_bytes(use_bracketed: bool, normalized: &str) -> Vec<u8> {
+    if use_bracketed {
+        encode_bracketed_paste(normalized)
+    } else {
+        normalized.as_bytes().to_vec()
+    }
+}
+
+/// bracketed，或必须整体输入的 shell 结构，都原样写入一次，
+/// 不把 heredoc、未闭合引号或块关键字拆成独立的 CR 命令。
+fn passthrough_paste(use_bracketed: bool, text: &str) -> bool {
+    (use_bracketed || has_multiline_shell_structure(text)) && !text.is_empty()
+}
+
+/// 本地终端没有 bracketed 能力：结构化的多行输入按行补 CR 逐行送入，
+/// 保留原来的本地粘贴语义（远端才交给 readline）。
+fn local_paste_lines(normalized: &str) -> Vec<Vec<u8>> {
+    normalized
+        .split('\n')
+        .map(|line| {
+            let mut buf = line.as_bytes().to_vec();
+            buf.push(b'\r');
+            buf
+        })
+        .collect()
+}
+
+/// 队列首条必须有 watchdog。远端主题重写 PS1 后可能不再发出
+/// `OSC 133;B`；真实事件仍可立即推进，但不能永久等待。
+fn should_watchdog_arm_for_first_command(shell_prompt_input_active: bool) -> bool {
+    !shell_prompt_input_active
+}
+
+/// Batch 在能拿到精确完成信号时必须等 InputStart/marker，不能靠静默推进。
+/// 普通粘贴队列若从提示符起跑就等 InputStart；若提示符状态未知、
+/// 只能靠 watchdog 起步，则后续只能依赖输出静默推进。
+fn queue_allows_quiet_advance(
+    is_batch_job: bool,
+    shell_integration_detected: bool,
+    batch_marker_present: bool,
+    started_at_prompt: bool,
+) -> bool {
+    if is_batch_job {
+        !(shell_integration_detected || batch_marker_present)
+    } else {
+        !shell_integration_detected || !started_at_prompt
+    }
+}
+
 /// 把多行文本拆分为批量命令队列。
 ///
 /// 以换行符分隔命令，但会把行尾带反斜杠（`\`）的续行与其下一行合并为
@@ -654,10 +704,9 @@ pub(crate) fn split_batch_commands(text: &str) -> Option<Vec<String>> {
 
 /// 多行粘贴是否应该拆成「一条条发送」的队列。
 ///
-/// 只有两种情况不拆：alt screen（vim/less 里的粘贴是数据不是命令）、
-/// 以及 `if/for/heredoc/引号跨行` 这类必须整体输入的 shell 结构。
-/// 即使远端 shell 支持 bracketed paste 也仍然逐条发送——整段粘贴会把
-/// 所有命令的输出一股脑吐出来，看不出每条命令对应哪段结果。
+/// 只用于不支持 bracketed paste 的远端简单命令。alt screen（vim/less
+/// 里粘贴的是数据）和 `if/for/heredoc/引号跨行` 这类必须整体输入的
+/// shell 结构都不能拆，否则会在中途被 shell 执行掉半条命令。
 fn batch_commands_for_paste(is_alt_screen: bool, text: &str) -> Option<Vec<String>> {
     if is_alt_screen || has_multiline_shell_structure(text) {
         return None;
@@ -1180,8 +1229,10 @@ pub struct TerminalView {
     command_queue: VecDeque<String>,
     /// 是否正在处理批量命令队列
     command_queue_active: bool,
-    /// 批量命令队列的 fallback 定时器（无 shell integration 时使用）
+    /// 批量命令队列的 fallback 定时器（首条 watchdog / 输出静默推进）
     command_queue_fallback_timer: Option<gpui::Task<()>>,
+    /// 本次队列是否在提示符就绪时起步；否则后续不能再等 OSC 133。
+    command_queue_started_at_prompt: bool,
     /// 批量命令队列定时器代号：每次发送/输出都会自增，使旧定时器失效
     command_queue_epoch: u64,
 
@@ -1726,6 +1777,7 @@ impl TerminalView {
             command_queue_active: false,
             shell_integration_detected: false,
             command_queue_fallback_timer: None,
+            command_queue_started_at_prompt: false,
             command_queue_epoch: 0,
             suggestion_debounce: None,
             cd_completion_client: None,
@@ -2544,10 +2596,15 @@ impl TerminalView {
                 if self.history_prompt.is_active() {
                     self.refresh_history_prompt_matches(cx);
                 }
-                // 批量命令：有输出就把“静默计时”往后推，
-                // 避免上一条命令还在打印就被插队发送下一条。
+                // 输出静默计时只顺延仍允许静默推进的队列；Batch 的精确完成
+                // 判定不能被 Wakeup 重新武装成定时猜完成。
                 if self.command_queue_active
-                    && !self.shell_integration_detected
+                    && queue_allows_quiet_advance(
+                        self.batch_job_id.is_some(),
+                        self.shell_integration_detected,
+                        self.batch_marker.is_some(),
+                        self.command_queue_started_at_prompt,
+                    )
                     && self.command_queue_fallback_timer.is_some()
                 {
                     self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
@@ -3898,6 +3955,11 @@ impl TerminalView {
             return;
         }
 
+        // OSC 133 只是提示符集成(自动化/补全)，不代表 readline/zsh 的粘贴能力。
+        // bracketed 是 readline 自身的行编辑协议，不得在这里提前替换其中的 LF/CR。
+        let normalized = normalize_paste_text(text);
+        let use_bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+
         if self.confirm_high_risk_command && self.contains_high_risk_command(text) {
             self.show_paste_confirm_dialog(
                 text.to_string(),
@@ -3909,15 +3971,29 @@ impl TerminalView {
             return;
         }
 
-        // Windows ConPTY supports bracketed paste through the console input mode even though
-        // it does not advertise BRACKETED_PASTE through the terminal parser.
-        let is_bracketed_paste = mode.contains(TermMode::BRACKETED_PASTE) || is_local;
+        if normalized.is_empty() {
+            self.focus_terminal(window, cx);
+            return;
+        }
 
-        if !is_bracketed_paste {
-            if let Some(hazard) = detect_unbracketed_paste_hazard(text) {
-                self.show_unbracketed_paste_block_dialog(text, hazard, window, cx);
-                return;
-            }
+        // 本地终端保持原有的逐行送入语义，不套用远端 readline 的协议。
+        if is_local && !use_bracketed {
+            self.paste_text_unchecked(text, window, cx);
+            return;
+        }
+
+        // 远端宣告 bracketed 时整段交给 readline；复杂 shell 结构也不能拆，
+        // 否则 heredoc/引号/块会被提前执行掉半条命令。
+        if passthrough_paste(use_bracketed, &normalized) {
+            self.apply_paste_to_history_prompt(&normalized, cx);
+            self.write_to_pty(paste_wire_bytes(use_bracketed, &normalized), cx);
+            self.focus_terminal(window, cx);
+            return;
+        }
+
+        if let Some(hazard) = detect_unbracketed_paste_hazard(text) {
+            self.show_unbracketed_paste_block_dialog(text, hazard, window, cx);
+            return;
         }
 
         self.paste_text_unchecked(text, window, cx);
@@ -3926,26 +4002,28 @@ impl TerminalView {
     fn paste_text_unchecked(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.terminal.read(cx).mode();
         let is_local = self.connection_kind(cx) == TerminalConnectionKind::Local;
+        let is_alt_screen = mode.contains(TermMode::ALT_SCREEN);
         let use_bracketed = mode.contains(TermMode::BRACKETED_PASTE);
         let normalized = normalize_paste_text(text);
 
-        // 多行命令一律走队列：一条条发、等上一条输出完再发下一条，
-        // 这样每条命令的结果都能单独看到。
+        // 只有不支持 bracketed 的远端简单多行命令才拆队列。正在排队的旧命令
+        // 要继续跑；新粘贴不追加或清空它，避免重复执行。
         if let Some(commands) =
             batch_commands_for_paste(mode.contains(TermMode::ALT_SCREEN), &normalized)
         {
-            if self.command_queue_active {
+            if self.command_queue_active && !self.command_queue.is_empty() {
+                window.push_notification(
+                    Notification::warning("多行命令仍在执行，本次粘贴未发送").autohide(true),
+                    cx,
+                );
                 tracing::info!(
                     target: "terminal.command_queue",
-                    appended = commands.len(),
-                    remaining = self.command_queue.len(),
-                    "批量命令：追加到正在执行的队列"
+                    "批量命令执行中，忽略这次粘贴"
                 );
-                self.command_queue.extend(commands);
             } else {
                 self.start_command_queue(commands, Some(window), cx);
+                self.focus_terminal(window, cx);
             }
-            self.focus_terminal(window, cx);
             return;
         }
 
@@ -3957,8 +4035,13 @@ impl TerminalView {
             "粘贴：未走批量队列，整段写入"
         );
 
-        // 队列执行中不接受普通粘贴，避免和队列抢输入
+        // 队列执行中不接受普通粘贴，避免和队列抢输入；必须让用户看见，
+        // 否则表现为“粘贴无响应”。
         if self.command_queue_active {
+            window.push_notification(
+                Notification::warning("多行命令仍在执行，本次粘贴未发送").autohide(true),
+                cx,
+            );
             tracing::info!(
                 target: "terminal.command_queue",
                 "批量命令执行中，忽略这次粘贴"
@@ -3975,8 +4058,8 @@ impl TerminalView {
                 "粘贴：单行或 shell 结构，整体写入"
             );
             self.write_to_pty(encode_bracketed_paste(&normalized), cx);
-        } else if is_local {
-            let lines: Vec<&str> = normalized.split('\n').collect();
+        } else if is_local && !is_alt_screen {
+            let lines = local_paste_lines(&normalized);
             if lines.len() > 1 {
                 tracing::info!(
                     target: "terminal.command_queue",
@@ -3984,18 +4067,10 @@ impl TerminalView {
                     lines = lines.len(),
                     "多行粘贴：本地终端逐行写入（每行间隔 30ms）"
                 );
-                let data_clone: Vec<Vec<u8>> = lines
-                    .iter()
-                    .map(|line| {
-                        let mut buf = line.as_bytes().to_vec();
-                        buf.push(b'\r');
-                        buf
-                    })
-                    .collect();
                 cx.spawn(async move |this, cx| {
-                    for chunk in data_clone {
+                    for line in lines {
                         let _ = this.update(cx, |this, cx| {
-                            this.write_to_pty(chunk, cx);
+                            this.write_to_pty(line, cx);
                         });
                         cx.background_executor()
                             .timer(Duration::from_millis(30))
@@ -4003,13 +4078,11 @@ impl TerminalView {
                     }
                 })
                 .detach();
-            } else {
-                let mut data = normalized.as_bytes().to_vec();
-                data.push(b'\r');
-                self.write_to_pty(data, cx);
+            } else if let Some(line) = lines.into_iter().next() {
+                self.write_to_pty(line, cx);
             }
         } else {
-            self.write_to_pty(normalized.into_bytes(), cx);
+            self.write_to_pty(paste_wire_bytes(use_bracketed, &normalized), cx);
         }
         self.focus_terminal(window, cx);
     }
@@ -4034,27 +4107,25 @@ impl TerminalView {
             self.write_to_pty(data, cx);
         }
 
+        // 上一条已发出：有精确完成信号时等 InputStart/marker，否则用输出静默推进。
+        let allows_quiet = queue_allows_quiet_advance(
+            self.batch_job_id.is_some(),
+            self.shell_integration_detected,
+            self.batch_marker.is_some(),
+            self.command_queue_started_at_prompt,
+        );
         if self.command_queue.is_empty() {
-            // 最后一条已发出：批量执行还要等「命令真正跑完」才算完成。
-            if self.batch_job_id.is_some() {
-                if self.shell_integration_detected || self.batch_marker.is_some() {
-                    // 等下一个 InputStart（OSC 133;B）或哨兵命中
-                    self.command_queue_active = false;
-                } else {
-                    // 两者都没有：退化为输出静默判定（保底）
-                    self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
-                }
+            if self.batch_job_id.is_some() && allows_quiet {
+                // Batch 且没有精确信号：安静下来后再判定最后一条跑完。
+                self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
             } else {
                 self.command_queue_active = false;
             }
             return;
         }
-
-        if !self.shell_integration_detected {
-            // 没有 OSC 133 事件可用：等输出安静下来再发下一条
+        if allows_quiet {
             self.arm_command_queue_timer(COMMAND_QUEUE_QUIET_DELAY, cx);
         }
-        // 有 shell integration 时等下一个 InputStart（OSC 133;B）
     }
 
     /// 让旧的队列定时器失效并自增代号
@@ -4095,6 +4166,7 @@ impl TerminalView {
         self.clear_command_queue();
         self.command_queue.extend(commands);
         self.command_queue_active = true;
+        self.command_queue_started_at_prompt = self.shell_prompt_input_active;
 
         tracing::info!(
             target: "terminal.command_queue",
@@ -4112,17 +4184,19 @@ impl TerminalView {
                     self.focus_terminal(window, cx);
                 }
             }
-        } else if !self.shell_integration_detected {
-            // 未检测到 shell integration：短暂等待后开始，之后按输出静默推进
+        }
+        // 无论集成标记是否为真，首条都不能永久等待 OSC 133;B。
+        if should_watchdog_arm_for_first_command(self.shell_prompt_input_active) {
             self.arm_command_queue_timer(COMMAND_QUEUE_FIRST_DELAY, cx);
         }
-        // 否则等待下一个 InputStart/PromptStart 事件
+        // OSC 133;B 到达则立即推进，无需等 watchdog。
     }
 
     /// 清空批量命令队列
     fn clear_command_queue(&mut self) {
         self.command_queue.clear();
         self.command_queue_active = false;
+        self.command_queue_started_at_prompt = false;
         self.bump_command_queue_epoch();
     }
 
@@ -6368,16 +6442,18 @@ mod tests {
         detect_multiline_shell_structure, detect_unbracketed_paste_hazard, encode_bracketed_paste,
         encode_mouse_modifiers, has_multiline_shell_structure, has_unterminated_shell_quote,
         high_risk_command_matches, history_prompt_available, history_prompt_dropdown_origin,
-        history_prompt_overlay_bounds, mouse_button_code, normalize_paste_text,
+        history_prompt_overlay_bounds, local_paste_lines, mouse_button_code, normalize_paste_text,
+        passthrough_paste, paste_wire_bytes, queue_allows_quiet_advance,
         selection_drag_autoscroll_delta, sgr_mouse_button_report, sgr_mouse_mode_enabled,
         sgr_mouse_wheel_report, should_advance_command_queue, should_confirm_local_terminal_close,
         should_defer_inline_history_prompt_input_to_text_system, should_defer_sgr_left_press,
         should_dismiss_history_prompt_for_keystroke, should_dismiss_history_prompt_for_mouse,
         should_dismiss_history_prompt_for_scroll, should_reset_history_prompt_for_terminal_event,
         should_scroll_to_bottom_on_user_input, should_start_selection_from_pending_sgr_press,
-        split_batch_commands, take_whole_scroll_lines,
+        should_watchdog_arm_for_first_command, split_batch_commands, take_whole_scroll_lines,
     };
     use crate::terminal_element::{TERMINAL_SURFACE_MAX_COLS, TERMINAL_SURFACE_MAX_LINES};
+
     #[test]
     fn terminal_surface_size_uses_available_grid_dimensions() {
         let size = TerminalSurfaceSize::from_bounds(
@@ -6803,6 +6879,57 @@ mod tests {
     }
 
     #[test]
+    fn bracketed_paste_takes_precedence_over_the_command_queue() {
+        // 旧路径与此相反：integration 标记为 true, 会先拆成 echo 1\recho 2\r
+        // 等 InputStart, 而不是把整段交给已经宣告支持的 readline。
+        assert!(passthrough_paste(true, "echo 1\necho 2"));
+        assert!(passthrough_paste(false, "cat <<EOF\nvalue\nEOF"));
+        assert!(!passthrough_paste(false, "echo 1\necho 2"));
+        assert!(!passthrough_paste(true, ""));
+
+        // 本地终端不套用 bracketed framing，而是逐行补 CR。
+        assert_eq!(
+            local_paste_lines("echo 1\necho 2"),
+            vec![b"echo 1\r".to_vec(), b"echo 2\r".to_vec()]
+        );
+    }
+
+    #[test]
+    fn batch_with_precise_completion_never_falls_back_to_output_silence() {
+        assert!(!queue_allows_quiet_advance(true, true, false, true));
+        assert!(!queue_allows_quiet_advance(true, false, true, true));
+        assert!(queue_allows_quiet_advance(true, false, false, true));
+        // 普通队列：从提示符起跑就等 InputStart，watchdog 起步才允许静默推进。
+        assert!(!queue_allows_quiet_advance(false, true, false, true));
+        assert!(queue_allows_quiet_advance(false, true, false, false));
+        assert!(queue_allows_quiet_advance(false, false, false, true));
+    }
+
+    #[test]
+    fn integration_detection_cannot_disarm_the_stall_watchdog() {
+        // 日志现场：at_prompt=false integration=true, 永远不会自动推进。
+        assert!(should_watchdog_arm_for_first_command(false));
+        assert!(!should_watchdog_arm_for_first_command(true));
+    }
+
+    #[test]
+    fn local_paste_is_written_raw_without_bracketed_framing() {
+        assert_eq!(paste_wire_bytes(false, "echo 1\necho 2"), b"echo 1\necho 2");
+    }
+
+    #[test]
+    fn bracketed_paste_bytes_match_readline_protocol() {
+        assert_eq!(
+            encode_bracketed_paste("cat <<EOF\nhello world\nEOF"),
+            b"\x1b[200~cat <<EOF\nhello world\nEOF\x1b[201~"
+        );
+        assert_eq!(
+            encode_bracketed_paste("echo \x1b[201~bad"),
+            b"\x1b[200~echo [201~bad\x1b[201~"
+        );
+    }
+
+    #[test]
     fn split_batch_commands_returns_none_for_single_line() {
         assert_eq!(split_batch_commands("echo hello"), None);
     }
@@ -7053,8 +7180,8 @@ ls
     }
 
     #[test]
-    fn multi_line_paste_always_uses_the_command_queue() {
-        // 即使远端 shell 支持 bracketed paste，也逐条发送，便于看到每条命令的结果
+    fn unbracketed_multiline_simple_commands_use_the_queue() {
+        // 远端未宣告 bracketed paste 时，简单命令才拆成队列逐条发送。
         assert_eq!(
             batch_commands_for_paste(
                 false,
