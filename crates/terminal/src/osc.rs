@@ -17,6 +17,8 @@ pub enum OscEvent {
     CommandStart { command: Option<String> },
     /// 命令执行完毕（OSC 133;D;<exit_code>）
     CommandFinished { exit_code: i32 },
+    /// 批量执行哨兵（OSC 133;E;__MTB_<job>_DONE）：不可见完成标记，不落入终端网格
+    BatchMarker(String),
     /// 工作目录变更（OSC 7;file://host/path）
     WorkingDirChanged(String),
     /// 记录 shell 实际执行过的命令（OSC 1337;Command=<base64>）
@@ -91,6 +93,7 @@ pub fn parse_osc_payload(payload: &str) -> Option<OscEvent> {
                 let code = d[2..].parse::<i32>().unwrap_or(-1);
                 Some(OscEvent::CommandFinished { exit_code: code })
             }
+            e if e.starts_with("E;__MTB_") => Some(OscEvent::BatchMarker(e[2..].to_string())),
             _ => None,
         };
     }
@@ -148,6 +151,19 @@ mod tests {
         assert_eq!(
             parse_osc_payload("133;D;127"),
             Some(OscEvent::CommandFinished { exit_code: 127 })
+        );
+    }
+
+    #[test]
+    fn parse_osc_batch_marker_only_accepts_mtb_prefix() {
+        assert_eq!(
+            parse_osc_payload("133;E;__MTB_2_DONE"),
+            Some(OscEvent::BatchMarker("__MTB_2_DONE".to_string()))
+        );
+        assert_eq!(parse_osc_payload("133;E;ls -la"), None);
+        assert_eq!(
+            extract_osc_events(b"\x1b]133;E;__MTB_3_DONE\x07"),
+            vec![OscEvent::BatchMarker("__MTB_3_DONE".to_string())]
         );
     }
 

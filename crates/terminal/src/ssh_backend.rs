@@ -354,6 +354,9 @@ impl SshBackend {
                                         TerminalEvent::CommandFinished { exit_code }
                                     );
                                 }
+                                OscEvent::BatchMarker(marker) => {
+                                    let _ = event_tx.send(TerminalEvent::BatchMarker(marker));
+                                }
                                 OscEvent::CommandRecorded(command) => {
                                     let _ = event_tx.send(
                                         TerminalEvent::CommandRecorded(command)

@@ -91,6 +91,8 @@ pub enum TerminalModelEvent {
     ///
     /// 批量执行（BatchExecute）依赖该事件判断目标是否执行完成。
     CommandFinished { exit_code: i32 },
+    /// 批量执行不可见哨兵（OSC 133;E;__MTB_<job>_DONE）
+    BatchMarker(String),
     /// 终端标题已更改
     TitleChanged(String),
     /// 终端响铃
@@ -1719,6 +1721,9 @@ impl Terminal {
                 }
                 cx.emit(TerminalModelEvent::CommandFinished { exit_code });
             }
+            TerminalEvent::BatchMarker(marker) => {
+                cx.emit(TerminalModelEvent::BatchMarker(marker));
+            }
             TerminalEvent::CommandRecorded(command) => {
                 self.record_history_entry(&command, cx);
             }
@@ -2164,7 +2169,9 @@ impl Terminal {
             return false;
         }
 
-        let start = (screen_lines - max_lines as i32).max(-history).max(0);
+        // 钳制到 scrollback 底部(-history)，允许搜索视口之前的最近历史行；
+        // 旧实现再 .max(0) 会把扫描范围限制在当前视口内，漏掉刚滚入历史的哨兵。
+        let start = (screen_lines - max_lines as i32).max(-history);
         let mut line = String::with_capacity(columns);
         for index in start..screen_lines {
             line.clear();
@@ -2754,6 +2761,24 @@ mod tests {
         processor.advance(&mut *terminal.term.lock(), b"__MTB_1_DONE\r\n");
         assert!(terminal.has_recent_line("__MTB_1_DONE", 10));
         assert!(!terminal.has_recent_line("__MTB_2_DONE", 10));
+    }
+
+    #[test]
+    fn has_recent_line_searches_recent_scrollback() {
+        let terminal = test_terminal_for_grid(40, 6);
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+
+        // 6 行视口：哨兵输出后再刷 12 行，使其滚出视口、进入 scrollback
+        processor.advance(&mut *terminal.term.lock(), b"__MTB_7_DONE\r\n");
+        for i in 0..12 {
+            processor.advance(
+                &mut *terminal.term.lock(),
+                format!("line {i}\r\n").as_bytes(),
+            );
+        }
+
+        assert!(terminal.has_recent_line("__MTB_7_DONE", 20));
+        assert!(!terminal.has_recent_line("__MTB_7_DONE", 5));
     }
 
     #[test]

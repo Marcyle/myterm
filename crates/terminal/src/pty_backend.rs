@@ -256,6 +256,8 @@ pub enum TerminalEvent {
     WorkingDirChanged(String),
     /// 命令执行完毕（OSC 133;D）
     CommandFinished { exit_code: i32 },
+    /// 批量执行不可见哨兵（OSC 133;E;__MTB_<job>_DONE）
+    BatchMarker(String),
     /// 记录 shell 实际执行过的命令
     CommandRecorded(String),
     /// ZMODEM（rz/sz）文件传输事件

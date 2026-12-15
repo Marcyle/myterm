@@ -656,6 +656,32 @@ fn queue_allows_quiet_advance(
     }
 }
 
+/// 构造无 shell integration 会话的批量执行脚本。
+///
+/// - `silent = true`（SSH / JMS Koko）：`stty -echo` 关闭输入回显，末尾用不可见的
+///   `OSC 133;E;__MTB_<job>_DONE` 上报完成，避免 `echo __MTB_*` 回显行和输出行污染
+///   终端；收尾恢复 `stty echo`。`printf` 用八进制 `\033`/`\007`，兼容 bash/zsh/dash。
+/// - `silent = false`（本地 ConPTY）：保留通用 `echo <marker>_DONE`，靠整行匹配判定。
+fn batch_sentinel_chain(job_id: u64, commands: &[String], silent: bool) -> String {
+    let prefix = format!("__MTB_{}_", job_id);
+    let mut script = String::new();
+    if silent {
+        script.push_str("stty -echo\r");
+    }
+    for command in commands {
+        script.push_str(&command.replace('\n', "\r"));
+        script.push('\r');
+    }
+    if silent {
+        script.push_str(&format!(
+            "printf '\\033]133;E;{prefix}DONE\\007'\rstty echo\r"
+        ));
+    } else {
+        script.push_str(&format!("echo {prefix}DONE\r"));
+    }
+    script
+}
+
 /// 把多行文本拆分为批量命令队列。
 ///
 /// 以换行符分隔命令，但会把行尾带反斜杠（`\`）的续行与其下一行合并为
@@ -1243,10 +1269,14 @@ pub struct TerminalView {
     batch_anchor: Option<terminal::terminal::TextAnchor>,
     /// 批量执行开始时间
     batch_started_at: Option<Instant>,
-    /// 无 shell integration 时的完成哨兵（`echo <marker>_DONE` 已写入）
+    /// 无 shell integration 时的完成哨兵（`__MTB_<job>_DONE` 已写入）
     batch_marker: Option<String>,
     /// 哨兵检查节流（避免每个输出事件都扫描 grid）
     batch_marker_check_at: Option<Instant>,
+    /// 被节流后挂起的补查任务（同一时刻只挂一个，避免 Wakeup 风暴排队重复扫描）
+    batch_marker_retry: Option<Task<()>>,
+    /// 当前哨兵链是否通过 `stty -echo` 关闭过回显，取消/超时时需补发 `stty echo`
+    batch_marker_silent: bool,
     /// 最近一条命令的退出码（from OSC 133;D）
     last_exit_code: Option<i32>,
     /// 所属分屏区域（「当前标签页」范围筛选用）
@@ -1808,6 +1838,8 @@ impl TerminalView {
             batch_started_at: None,
             batch_marker: None,
             batch_marker_check_at: None,
+            batch_marker_retry: None,
+            batch_marker_silent: false,
             last_exit_code: None,
             owning_pane_area: None,
         };
@@ -2570,6 +2602,18 @@ impl TerminalView {
                 self.local_command_running = false;
                 self.last_exit_code = Some(*exit_code);
             }
+            TerminalModelEvent::BatchMarker(marker) => {
+                // 不可见 OSC 哨兵：stty -echo 期间由 printf 输出，不依赖 grid 文本
+                if self.batch_marker.as_deref() == Some(marker.as_str()) {
+                    tracing::info!(
+                        target: "terminal.batch",
+                        marker = %marker,
+                        "批量执行：OSC 哨兵命中，判定命令已结束"
+                    );
+                    self.batch_marker_silent = false;
+                    self.finish_batch_if_needed(cx);
+                }
+            }
             TerminalModelEvent::ChildExit(_) => {
                 self.shell_prompt_input_active = false;
                 self.local_command_running = false;
@@ -2651,6 +2695,8 @@ impl TerminalView {
                 self.last_exit_code = Some(*exit_code);
                 cx.notify();
             }
+            // BatchMarker 的完成判定在上面的状态机分支处理，这里无需 UI 刷新
+            TerminalModelEvent::BatchMarker(_) => {}
             TerminalModelEvent::Zmodem(event) => {
                 self.handle_zmodem_event(event, window, cx);
             }
@@ -4303,33 +4349,30 @@ impl TerminalView {
 
     /// 无 shell integration 的会话：把命令链 + 完成哨兵一次性写入 PTY。
     ///
-    /// 并发场景下没有 OSC 133 就无法知道「命令何时结束」，只能靠 shell 回写
-    /// 一行唯一哨兵。`echo` 在 sh/bash/zsh/dash/PowerShell/cmd 下都能用，因此不
-    /// 需要区分 shell 类型；代价是拿不到退出码（由上层标为未知）。
+    /// 并发场景下没有 OSC 133 就无法知道「命令何时结束」。本地终端保持通用
+    /// `echo <marker>_DONE`；SSH / JMS Koko 用 `stty -echo` + 不可见 OSC 哨兵，
+    /// 避免哨兵回显/输出污染终端（代价是拿不到退出码，由上层标为未知）。
     fn write_batch_script_with_marker(
         &mut self,
         job_id: u64,
         commands: &[String],
         cx: &mut Context<Self>,
     ) {
-        let prefix = format!("__MTB_{}_", job_id);
-        let mut script = String::new();
-        for (index, command) in commands.iter().enumerate() {
-            script.push_str(&command.replace('\n', "\r"));
-            script.push_str(&format!("\recho {prefix}{index}\r"));
-        }
-        script.push_str(&format!("echo {prefix}DONE\r"));
+        let silent = self.connection_kind(cx) != TerminalConnectionKind::Local;
+        let script = batch_sentinel_chain(job_id, commands, silent);
 
         tracing::info!(
             target: "terminal.batch",
             job = job_id,
             commands = commands.len(),
+            silent,
             "批量执行：无 shell integration，写入哨兵链"
         );
 
         self.command_queue_active = false;
-        self.batch_marker = Some(format!("{prefix}DONE"));
+        self.batch_marker = Some(format!("__MTB_{job_id}_DONE"));
         self.batch_marker_check_at = None;
+        self.batch_marker_silent = silent;
         self.write_to_pty(script.into_bytes(), cx);
     }
 
@@ -4340,7 +4383,22 @@ impl TerminalView {
         };
         let now = Instant::now();
         if let Some(last) = self.batch_marker_check_at {
-            if now.duration_since(last) < Duration::from_millis(200) {
+            let elapsed = now.duration_since(last);
+            if elapsed < Duration::from_millis(200) {
+                // 节流不能丢掉最后一次检查：否则 DONE 与后续静默输出挤在同一窗口里时，
+                // 哨兵会被跳过，且终端静默后不再产生 Wakeup，任务永远卡住。
+                // 用字段挂住补查任务，Wakeup 风暴期间最多只排一次。
+                if self.batch_marker_retry.is_none() {
+                    let delay = Duration::from_millis(200) - elapsed;
+                    let task = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.batch_marker_retry = None;
+                            this.check_batch_marker(cx);
+                        });
+                    });
+                    self.batch_marker_retry = Some(task);
+                }
                 return;
             }
         }
@@ -4352,20 +4410,26 @@ impl TerminalView {
                 marker = %marker,
                 "批量执行：哨兵命中，判定命令已结束"
             );
-            self.batch_marker = None;
-            self.batch_marker_check_at = None;
             self.finish_batch_if_needed(cx);
         }
     }
 
     /// 取消批量执行：清空队列并向前台进程发 Ctrl-C。
     pub fn batch_cancel(&mut self, cx: &mut Context<Self>) {
+        let restore_echo = self.batch_marker_silent;
         self.clear_command_queue();
         self.batch_anchor = None;
         self.batch_started_at = None;
         self.batch_marker = None;
         self.batch_marker_check_at = None;
-        self.write_to_pty(vec![0x03], cx);
+        self.batch_marker_retry.take();
+        self.batch_marker_silent = false;
+        if restore_echo {
+            // 哨兵链被 Ctrl-C 打断时末尾的 `stty echo` 可能尚未执行，显式恢复回显
+            self.write_to_pty(b"\x03stty echo\r".to_vec(), cx);
+        } else {
+            self.write_to_pty(vec![0x03], cx);
+        }
         if let Some(job_id) = self.batch_job_id.take() {
             tracing::info!(target: "terminal.batch", job = job_id, "批量执行：已取消");
             cx.emit(TerminalViewEvent::BatchQueueFinished { job_id });
@@ -4421,6 +4485,8 @@ impl TerminalView {
             self.command_queue_active = false;
             self.batch_marker = None;
             self.batch_marker_check_at = None;
+            self.batch_marker_retry.take();
+            self.batch_marker_silent = false;
             tracing::info!(
                 target: "terminal.batch",
                 job = job_id,
@@ -6903,6 +6969,32 @@ mod tests {
         assert!(!queue_allows_quiet_advance(false, true, false, true));
         assert!(queue_allows_quiet_advance(false, true, false, false));
         assert!(queue_allows_quiet_advance(false, false, false, true));
+    }
+
+    #[test]
+    fn batch_sentinel_chain_hides_remote_markers_with_stty_and_osc() {
+        let commands = vec!["ls".to_string(), "echo done".to_string()];
+        let chain = super::batch_sentinel_chain(2, &commands, true);
+        assert_eq!(
+            chain,
+            "stty -echo\rls\recho done\rprintf '\\033]133;E;__MTB_2_DONE\\007'\rstty echo\r"
+        );
+        assert!(!chain.contains("echo __MTB_"));
+
+        let events = terminal::osc::extract_osc_events(b"\x1b]133;E;__MTB_2_DONE\x07");
+        assert_eq!(
+            events,
+            vec![terminal::osc::OscEvent::BatchMarker(
+                "__MTB_2_DONE".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn batch_sentinel_chain_keeps_single_portable_echo_for_local() {
+        let commands = vec!["echo a".to_string(), "echo b".to_string()];
+        let chain = super::batch_sentinel_chain(1, &commands, false);
+        assert_eq!(chain, "echo a\recho b\recho __MTB_1_DONE\r");
     }
 
     #[test]
