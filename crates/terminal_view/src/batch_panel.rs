@@ -6,9 +6,9 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::input::{Input, InputState};
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
 use rust_i18n::t;
 use std::time::Duration;
@@ -83,9 +83,7 @@ impl BatchExecutePanel {
         // 会话列表会随 tab 开关变化，打开面板期间轻量轮询刷新
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
                     .update(cx, |this, cx| this.refresh_rows(true, cx))
                     .is_err()
@@ -139,9 +137,7 @@ impl BatchExecutePanel {
 
                 let in_scope = match scope {
                     BatchScope::AllSessions => true,
-                    BatchScope::CurrentTab => {
-                        meta.group.is_some() && meta.group == source_group
-                    }
+                    BatchScope::CurrentTab => meta.group.is_some() && meta.group == source_group,
                 };
 
                 let selected = if preserve && previously_selected.contains(&meta.entity_id) {
@@ -217,11 +213,7 @@ impl BatchExecutePanel {
                 pasted += 1;
             }
         }
-        self.status_line = Some(
-            t!("Batch.pasted", count = pasted)
-                .to_string()
-                .into(),
-        );
+        self.status_line = Some(t!("Batch.pasted", count = pasted).to_string().into());
         cx.notify();
     }
 
@@ -309,11 +301,7 @@ impl BatchExecutePanel {
         let count = targets.len();
         self.runner
             .update(cx, |runner, cx| runner.start(targets, commands, cx));
-        self.status_line = Some(
-            t!("Batch.started", count = count)
-                .to_string()
-                .into(),
-        );
+        self.status_line = Some(t!("Batch.started", count = count).to_string().into());
         cx.notify();
     }
 
@@ -326,7 +314,10 @@ impl BatchExecutePanel {
     fn render_scope_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = h_flex().gap_2().items_center();
         let options = [
-            (BatchScope::CurrentTab, t!("Batch.scope_current_tab").to_string()),
+            (
+                BatchScope::CurrentTab,
+                t!("Batch.scope_current_tab").to_string(),
+            ),
             (BatchScope::AllSessions, t!("Batch.scope_all").to_string()),
         ];
         for (index, (scope, label)) in options.into_iter().enumerate() {
@@ -337,8 +328,14 @@ impl BatchExecutePanel {
                     .px_2()
                     .py_1()
                     .rounded_md()
+                    .text_color(if active {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
                     .cursor_pointer()
-                    .when(active, |this| this.border_1())
+                    .when(active, |this| this.bg(cx.theme().accent.opacity(0.10)))
+                    .hover(|this| this.bg(cx.theme().foreground.opacity(0.05)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
                     .child(div().text_sm().child(label)),
             );
@@ -420,17 +417,47 @@ impl Render for BatchExecutePanel {
                     .items_center()
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if selected {
+                        cx.theme().accent.opacity(0.25)
+                    } else {
+                        cx.theme().transparent
+                    })
                     .cursor_pointer()
-                    .when(selected, |this| this.border_1())
+                    .when(selected, |this| this.bg(cx.theme().accent.opacity(0.09)))
+                    .hover(|this| this.bg(cx.theme().foreground.opacity(0.05)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(id, cx)))
-                    .child(div().text_sm().child(if selected { "☑" } else { "☐" }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if selected {
+                                cx.theme().accent
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(if selected { "☑" } else { "☐" }),
+                    )
                     .child(div().flex_1().text_sm().child(title))
-                    .child(div().text_xs().child(kind))
-                    .child(div().text_xs().child(state))
-                    .children(
-                        skip_reason.map(|reason| div().text_xs().child(reason)),
-                    ),
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(cx.theme().secondary.opacity(0.32))
+                            .text_color(cx.theme().muted_foreground)
+                            .text_xs()
+                            .child(kind),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(state),
+                    )
+                    .children(skip_reason.map(|reason| {
+                        div().text_xs().text_color(cx.theme().warning).child(reason)
+                    })),
             );
         }
 
@@ -458,7 +485,10 @@ impl Render for BatchExecutePanel {
             results = results.child(
                 v_flex()
                     .gap_0p5()
+                    .px_2()
                     .py_1()
+                    .rounded(px(6.0))
+                    .bg(cx.theme().secondary.opacity(0.12))
                     .child(
                         h_flex()
                             .gap_2()
@@ -470,9 +500,11 @@ impl Render for BatchExecutePanel {
                                     .text_color(status_color)
                                     .child(report.status.label()),
                             )
-                            .children(report.exit_code.map(|code| {
-                                div().text_xs().child(format!("exit {}", code))
-                            }))
+                            .children(
+                                report
+                                    .exit_code
+                                    .map(|code| div().text_xs().child(format!("exit {}", code))),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -518,12 +550,26 @@ impl Render for BatchExecutePanel {
             .gap_3()
             .p_1()
             .child(self.render_scope_row(cx))
-            .child(div().text_xs().child(t!("Batch.targets").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("Batch.targets").to_string()),
+            )
             .child(list)
-            .child(div().text_xs().child(t!("Batch.command").to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("Batch.command").to_string()),
+            )
             .child(
                 div()
                     .border_1()
+                    .border_color(cx.theme().border.opacity(0.45))
+                    .bg(cx.theme().secondary.opacity(0.24))
                     .rounded_md()
                     .p_1()
                     .child(Input::new(&self.command_input)),
@@ -557,7 +603,7 @@ impl Render for BatchExecutePanel {
                     .child(
                         Button::new("batch-paste")
                             .small()
-                            .outline()
+                            .ghost()
                             .disabled(!can_send)
                             .label(t!("Batch.paste_only").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.on_paste_only(cx))),
@@ -568,7 +614,9 @@ impl Render for BatchExecutePanel {
                             .primary()
                             .disabled(!can_send)
                             .label(t!("Batch.execute").to_string())
-                            .on_click(cx.listener(|this, _, window, cx| this.on_execute(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.on_execute(window, cx)),
+                            ),
                     ),
             )
             .when(!reports.is_empty(), |this| this.child(results))

@@ -159,13 +159,15 @@ impl Render for JmsSessionBadge {
             .mr_1()
             .rounded_full()
             .border_1()
-            .border_color(border)
+            .border_color(border.opacity(0.25))
             .bg(bg)
             .text_color(fg)
             .text_xs()
             .cursor_pointer()
             .flex_shrink_0()
-            .when(!expired, |this| this.hover(|style| style.shadow_sm()))
+            .when(!expired, |this| {
+                this.hover(|style| style.bg(cx.theme().foreground.opacity(0.05)))
+            })
             .tooltip(move |_window, cx| {
                 cx.new(|_| gpui_component::tooltip::Tooltip::new(tooltip_text.clone()))
                     .into()
@@ -180,14 +182,7 @@ impl Render for JmsSessionBadge {
                     this.open_session_tab(window, cx);
                 }
             }))
-            .child(
-                div()
-                    .w(px(8.0))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(dot_bg)
-                    .when(!expired, |this| this.shadow_sm()),
-            )
+            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot_bg))
             .child("JMS")
             .into_any_element()
     }

@@ -13,7 +13,7 @@ use gpui_component::notification::Notification;
 use gpui_component::progress::Progress;
 use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarShow};
 use gpui_component::{
-    BlinkCursor, Icon, IconName, Sizable, Size, WindowExt, h_flex, kbd::Kbd, v_flex,
+    ActiveTheme, BlinkCursor, Icon, IconName, Sizable, Size, WindowExt, h_flex, kbd::Kbd, v_flex,
 };
 
 /// 指向 assets 中 agent SVG 的图标句柄(实现 IconNamed 以接入 Icon 体系)
@@ -4181,11 +4181,7 @@ impl TerminalView {
     }
 
     /// shell prompt 就绪时触发队列下一条命令
-    fn on_shell_prompt_ready(
-        &mut self,
-        mut window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_shell_prompt_ready(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         // 收到 OSC 133 事件后取消 fallback 定时器，改由事件驱动
         self.command_queue_fallback_timer.take();
         if self.command_queue_active && !self.command_queue.is_empty() {
@@ -4442,11 +4438,7 @@ impl TerminalView {
         &mut self,
         max_lines: usize,
         cx: &App,
-    ) -> (
-        terminal::terminal::CapturedText,
-        Option<i32>,
-        Duration,
-    ) {
+    ) -> (terminal::terminal::CapturedText, Option<i32>, Duration) {
         let took = self
             .batch_started_at
             .take()
@@ -4988,19 +4980,14 @@ impl TerminalView {
     }
 
     /// JMS 占位终端的引导提示(请从左侧资产树选择资产)
-    fn render_jms_placeholder_overlay(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_jms_placeholder_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.6,
-            })
+            .bg(cx.theme().overlay)
             .child(
                 div()
                     .flex()
@@ -5012,19 +4999,19 @@ impl TerminalView {
                         Icon::new(IconName::Server)
                             .mono()
                             .with_size(px(40.0))
-                            .text_color(rgb(0x10b981)),
+                            .text_color(cx.theme().accent),
                     )
                     .child(
                         div()
                             .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
                             .child("已登录 JumpServer"),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0xa0a0a0))
+                            .text_color(cx.theme().muted_foreground)
                             .child("请从右侧资产树选择一个资产开始连接"),
                     ),
             )
@@ -5050,12 +5037,7 @@ impl TerminalView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.7,
-            })
+            .bg(cx.theme().overlay)
             .child(
                 div()
                     .flex()
@@ -5063,9 +5045,10 @@ impl TerminalView {
                     .items_center()
                     .gap_4()
                     .p_6()
-                    .bg(rgb(0x2d2d2d))
-                    .rounded_lg()
-                    .shadow_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.35))
+                    .rounded(px(12.0))
                     .w(px(560.0))
                     .max_w(px(640.0))
                     .child(
@@ -5082,16 +5065,16 @@ impl TerminalView {
                                 .mono()
                                 .with_size(px(24.0))
                                 .text_color(if is_connecting {
-                                    rgb(0xfbbf24)
+                                    cx.theme().warning
                                 } else {
-                                    rgb(0xef4444)
+                                    cx.theme().danger
                                 }),
                             )
                             .child(
                                 div()
                                     .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
                                     .child(if is_connecting {
                                         t!("SshSession.connecting")
                                     } else {
@@ -5103,7 +5086,7 @@ impl TerminalView {
                         this.child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(0xef4444))
+                                .text_color(cx.theme().danger)
                                 .max_w(px(350.0))
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -5113,7 +5096,7 @@ impl TerminalView {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x9ca3af))
+                            .text_color(cx.theme().muted_foreground)
                             .child(if is_connecting {
                                 t!("SshSession.establishing")
                             } else {
@@ -6186,9 +6169,11 @@ impl Render for TerminalView {
                                 .top(relative_y + px(20.0))
                                 .px_2()
                                 .py_1()
-                                .bg(rgb(0x3d3d3d))
+                                .bg(cx.theme().popover)
+                                .text_color(cx.theme().popover_foreground)
                                 .rounded_md()
-                                .shadow_md()
+                                .border_1()
+                                .border_color(cx.theme().border.opacity(0.45))
                                 .text_size(px(11.0))
                                 .child(
                                     div()
@@ -6198,14 +6183,14 @@ impl Render for TerminalView {
                                         .child(
                                             div()
                                                 .px_1()
-                                                .bg(rgb(0x4d4d4d))
+                                                .bg(cx.theme().secondary.opacity(0.5))
                                                 .rounded_sm()
-                                                .text_color(rgb(0xcccccc))
+                                                .text_color(cx.theme().muted_foreground)
                                                 .child(tooltip.action_hint),
                                         )
                                         .child(
                                             div()
-                                                .text_color(rgb(0x888888))
+                                                .text_color(cx.theme().muted_foreground)
                                                 .child(tooltip.action_text),
                                         ),
                                 )
@@ -6281,22 +6266,12 @@ impl Render for TerminalView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_full()
-                        .bg(Hsla {
-                            h: 0.,
-                            s: 0.,
-                            l: 0.2,
-                            a: 0.2,
-                        })
+                        .rounded(px(8.0))
+                        .bg(cx.theme().secondary.opacity(0.9))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.4))
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(Hsla {
-                                h: 0.,
-                                s: 0.,
-                                l: 0.3,
-                                a: 0.35,
-                            })
-                        })
+                        .hover(|s| s.bg(cx.theme().secondary))
                         .on_click(move |_, _window, cx| {
                             sidebar.update(cx, |sidebar, cx| {
                                 sidebar.expand(cx);
@@ -6305,7 +6280,7 @@ impl Render for TerminalView {
                         .child(
                             Icon::new(IconName::ChevronRight)
                                 .with_size(Size::Medium)
-                                .text_color(gpui::white()),
+                                .text_color(cx.theme().foreground),
                         ),
                 )
             })

@@ -58,6 +58,17 @@ impl PopupWindowOptions {
         self.height = height;
         self
     }
+
+    /// Compact form windows should not expose an unnecessarily tall default.
+    pub fn compact_form(mut self) -> Self {
+        self.min_height = 240.0;
+        self
+    }
+
+    /// Size of the type-selection step. Form steps resize this same window.
+    pub const fn selection_size() -> (f32, f32) {
+        (920.0, 340.0)
+    }
 }
 
 /// 创建弹出窗口

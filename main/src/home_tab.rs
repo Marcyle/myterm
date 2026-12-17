@@ -8,6 +8,8 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, actions, div,
     px,
 };
+use gpui_component::button::ButtonCustomVariant;
+use gpui_component::tab::TabBar;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, Size, WindowExt,
     button::{Button, ButtonVariants as _},
@@ -609,8 +611,8 @@ impl HomePage {
                             .max_h(px(360.0))
                             .p(px(8.0))
                             .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(cx.theme().radius),
+                            .border_color(cx.theme().border.opacity(0.35))
+                            .rounded(px(10.0)),
                     ),
                 )
                 .alert()
@@ -639,7 +641,7 @@ impl HomePage {
         let parent = cx.entity();
         let parent_window = window.window_handle();
         open_popup_window(
-            PopupWindowOptions::new(t!("Home.new_connection").to_string()).size(1100.0, 700.0),
+            PopupWindowOptions::new(t!("Home.new_connection").to_string()).size(920.0, 340.0),
             move |window, cx| {
                 cx.new(|cx| NewConnectionWindow::new(parent, parent_window, window, cx))
             },
@@ -1386,7 +1388,7 @@ impl HomePage {
             } else {
                 t!("SSH.new").to_string()
             })
-            .size(700.0, 650.0),
+            .size(700.0, 480.0),
             move |window, cx| cx.new(|cx| SshFormWindow::new(config, window, cx)),
             cx,
         );
@@ -1770,35 +1772,48 @@ impl HomePage {
                 })
                 .child(
                     v_flex()
-                        .gap_4()
+                        .gap_3()
                         .p_4()
                         .child(
                             h_flex()
                                 .items_center()
                                 .gap_3()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(cx.theme().secondary.opacity(0.24))
                                 .child(
                                     div()
                                         .text_sm()
                                         .flex_shrink_0()
                                         .w(px(80.))
+                                        .text_color(cx.theme().muted_foreground)
                                         .child(t!("Encryption.repo_password_label").to_string()),
                                 )
                                 .child(Input::new(&key_input_for_render).mask_toggle().w_full()),
                         )
                         .child(
                             v_flex()
-                                .gap_2()
+                                .gap_1p5()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(cx.theme().secondary.opacity(0.12))
                                 .child(
-                                    div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                                    div().text_sm().font_weight(FontWeight::MEDIUM).child(
                                         t!("Encryption.remember_password_title").to_string(),
                                     ),
                                 )
-                                .child(div().text_sm().child(
-                                    t!("Encryption.remember_password_detail_local").to_string(),
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            t!("Encryption.remember_password_detail_local")
+                                                .to_string(),
+                                        ),
+                                ),
                         )
                         .when_some(error_msg_for_render.read(cx).clone(), |this, msg| {
-                            this.child(div().text_sm().text_color(cx.theme().danger).child(msg))
+                            this.child(div().text_xs().text_color(cx.theme().danger).child(msg))
                         }),
                 )
         });
@@ -1847,6 +1862,64 @@ impl HomePage {
         cx.notify();
     }
 
+    fn render_rail_button(
+        id: impl Into<SharedString>,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        count: Option<usize>,
+        selected: bool,
+        cx: &App,
+    ) -> Button {
+        let label: SharedString = label.into();
+        let fg = if selected {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
+        Button::new(id.into())
+            .w_full()
+            .compact()
+            .justify_start()
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(fg)
+                    .color(if selected {
+                        cx.theme().accent.opacity(0.10)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(cx.theme().foreground.opacity(0.05))
+                    .border(cx.theme().transparent),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_shrink_0().child(icon.mono().with_size(px(14.0))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .whitespace_nowrap()
+                            .child(gpui_component::label::Label::new(label)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .ml_auto()
+                    .min_w(px(22.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(fg.opacity(0.70))
+                    .when(count.is_none(), |this| this.hidden())
+                    .children(count.map(|count| count.to_string())),
+            )
+    }
+
     fn render_rail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_all = self.rail_view == RailView::All
             && self.selected_group_id.is_none()
@@ -1875,118 +1948,112 @@ impl HomePage {
         let has_master_key = crypto::has_master_key();
 
         v_flex()
-            .w(px(216.0))
+            .w(px(192.0))
             .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .p_2()
-            .gap_1()
+            .bg(cx.theme().sidebar)
+            .px_2()
+            .py_3()
+            .gap_0p5()
             .child(
-                Button::new("rail-all")
+                h_flex()
                     .w_full()
-                    .justify_start()
-                    .when(is_all, |b| b.primary())
-                    .when(!is_all, |b| b.ghost())
+                    .h(px(40.0))
+                    .px_2()
+                    .gap_2p5()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_4()
-                            .child(IconName::Apps.mono().with_size(px(15.0)))
-                            .child(div().text_sm().child("全部连接"))
-                            .child(
-                                div()
-                                    .ml_auto()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(total_count.to_string()),
-                            ),
+                        Icon::from_path("icons/brand.svg")
+                            .with_size(px(26.0))
+                            .color(),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rail_view = RailView::All;
-                        this.selected_group_id = None;
-                        this.selected_default_group = false;
-                        cx.notify();
-                    })),
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("工作台"),
+                    ),
+            )
+            .child(div().w_full().h(px(10.0)))
+            .child(
+                Self::render_rail_button(
+                    "rail-all",
+                    IconName::Apps.mono().text_color(if is_all {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.8)
+                    }),
+                    "全部连接",
+                    Some(total_count),
+                    is_all,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rail_view = RailView::All;
+                    this.selected_group_id = None;
+                    this.selected_default_group = false;
+                    cx.notify();
+                })),
             )
             .child(
-                Button::new("rail-fav")
-                    .w_full()
-                    .justify_start()
-                    .when(is_fav, |b| b.primary())
-                    .when(!is_fav, |b| b.ghost())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_4()
-                            .child(IconName::Star.mono().with_size(px(15.0)))
-                            .child(div().text_sm().child("收藏"))
-                            .child(
-                                div()
-                                    .ml_auto()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(fav_count.to_string()),
-                            ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rail_view = RailView::Favorite;
-                        this.selected_group_id = None;
-                        this.selected_default_group = false;
-                        cx.notify();
-                    })),
+                Self::render_rail_button(
+                    "rail-fav",
+                    IconName::Star.mono().text_color(if is_fav {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.8)
+                    }),
+                    "收藏",
+                    Some(fav_count),
+                    is_fav,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rail_view = RailView::Favorite;
+                    this.selected_group_id = None;
+                    this.selected_default_group = false;
+                    cx.notify();
+                })),
             )
             .child(
-                Button::new("rail-recent")
-                    .w_full()
-                    .justify_start()
-                    .when(is_recent, |b| b.primary())
-                    .when(!is_recent, |b| b.ghost())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_4()
-                            .child(IconName::History.mono().with_size(px(15.0)))
-                            .child(div().text_sm().child("最近使用"))
-                            .when(recent_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .ml_auto()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(recent_count.to_string()),
-                                )
-                            }),
-                    )
-                    .tooltip("显示最近使用的连接（最多 5 条）")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.rail_view = RailView::Recent;
-                        this.selected_group_id = None;
-                        this.selected_default_group = false;
-                        cx.notify();
-                    })),
+                Self::render_rail_button(
+                    "rail-recent",
+                    IconName::History.mono().text_color(if is_recent {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.8)
+                    }),
+                    "最近使用",
+                    (recent_count > 0).then_some(recent_count),
+                    is_recent,
+                    cx,
+                )
+                .tooltip("显示最近使用的连接（最多 5 条）")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rail_view = RailView::Recent;
+                    this.selected_group_id = None;
+                    this.selected_default_group = false;
+                    cx.notify();
+                })),
             )
             .child(
                 h_flex()
                     .px_2()
-                    .pt_3()
+                    .pt_5()
                     .pb_1()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(cx.theme().muted_foreground.opacity(0.7))
                             .child("分组"),
                     )
                     .child(
                         Button::new("btn-new-workspace")
+                            .compact()
                             .icon(IconName::Plus)
-                            .label("新建分组")
                             .xsmall()
                             .ghost()
+                            .text_color(cx.theme().muted_foreground.opacity(0.7))
                             .tooltip("新建分组")
                             .on_click(cx.listener(|_, _, window, cx| {
                                 show_workspace_dialog(cx.entity(), None, String::new(), window, cx);
@@ -1999,7 +2066,7 @@ impl HomePage {
                     .id("rail-groups-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .gap_1()
+                    .gap_0p5()
                     .children(self.workspaces.iter().map(|ws| {
                         let ws_id = ws.id;
                         let count = self
@@ -2019,61 +2086,21 @@ impl HomePage {
 
                         let row_id =
                             SharedString::from(format!("rail-grp-row-{}", ws_id.unwrap_or(0)));
-                        let ws_name = ws.name.clone();
-                        let edit_ws_name = ws_name.clone();
-                        let is_grp_empty = count == 0;
+                        let edit_ws_name = ws.name.clone();
 
                         h_flex()
                             .id(row_id.clone())
                             .group(row_id.clone())
                             .w_full()
                             .items_center()
-                            .gap_1()
                             .child(
-                                Button::new(SharedString::from(format!(
-                                    "rail-grp-{}",
-                                    ws_id.unwrap_or(0)
-                                )))
-                                .flex_1()
-                                .justify_start()
-                                .when(is_grp_selected, |b| b.primary())
-                                .when(!is_grp_selected, |b| b.ghost())
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_4()
-                                        .child(
-                                            IconName::Folder.mono().with_size(px(15.0)).text_color(
-                                                if is_grp_empty && !is_grp_selected {
-                                                    dot_color.opacity(0.45)
-                                                } else {
-                                                    dot_color
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .when(is_grp_empty && !is_grp_selected, |d| {
-                                                    d.text_color(cx.theme().muted_foreground)
-                                                })
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(ws_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .ml_auto()
-                                                .text_xs()
-                                                .text_color(if is_grp_selected {
-                                                    cx.theme().primary_foreground.opacity(0.8)
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                })
-                                                .child(count.to_string()),
-                                        ),
+                                Self::render_rail_button(
+                                    SharedString::from(format!("rail-grp-{}", ws_id.unwrap_or(0))),
+                                    IconName::Folder.mono().text_color(dot_color),
+                                    SharedString::from(ws.name.clone()),
+                                    Some(count),
+                                    is_grp_selected,
+                                    cx,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -2090,10 +2117,12 @@ impl HomePage {
                             )
                             .when_some(ws_id, |this, id| {
                                 this.child(
-                                    div()
+                                    h_flex()
+                                        .absolute()
+                                        .right_2()
+                                        .gap_0p5()
                                         .invisible()
                                         .group_hover(row_id.clone(), |s| s.visible())
-                                        .flex_shrink_0()
                                         .child(
                                             Button::new(SharedString::from(format!(
                                                 "rename-ws-{}",
@@ -2101,7 +2130,12 @@ impl HomePage {
                                             )))
                                             .icon(IconName::Edit)
                                             .xsmall()
-                                            .ghost()
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .color(cx.theme().sidebar.opacity(0.96))
+                                                    .hover(cx.theme().foreground.opacity(0.10))
+                                                    .border(cx.theme().transparent),
+                                            )
                                             .tooltip("重命名分组")
                                             .on_click(cx.listener(move |_, _, window, cx| {
                                                 cx.stop_propagation();
@@ -2113,13 +2147,7 @@ impl HomePage {
                                                     cx,
                                                 );
                                             })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .invisible()
-                                        .group_hover(row_id.clone(), |s| s.visible())
-                                        .flex_shrink_0()
+                                        )
                                         .child(
                                             Button::new(SharedString::from(format!(
                                                 "del-ws-{}",
@@ -2127,7 +2155,12 @@ impl HomePage {
                                             )))
                                             .icon(IconName::Remove)
                                             .xsmall()
-                                            .ghost()
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .color(cx.theme().sidebar.opacity(0.96))
+                                                    .hover(cx.theme().danger.opacity(0.10))
+                                                    .border(cx.theme().transparent),
+                                            )
                                             .tooltip("移除分组")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
@@ -2140,48 +2173,22 @@ impl HomePage {
                     // 默认分组入口：未归入任何分组的连接（与内容区「默认分组」对应）
                     .when(ungrouped_count > 0, |rail| {
                         rail.child(
-                            Button::new("rail-default-group")
-                                .w_full()
-                                .justify_start()
-                                .when(is_default_selected, |b| b.primary())
-                                .when(!is_default_selected, |b| b.ghost())
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_4()
-                                        .child(
-                                            IconName::Inbox
-                                                .mono()
-                                                .with_size(px(15.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child("默认分组"),
-                                        )
-                                        .child(
-                                            div()
-                                                .ml_auto()
-                                                .text_xs()
-                                                .text_color(if is_default_selected {
-                                                    cx.theme().primary_foreground.opacity(0.8)
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                })
-                                                .child(ungrouped_count.to_string()),
-                                        ),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_default_group = !this.selected_default_group;
-                                    this.selected_group_id = None;
-                                    this.rail_view = RailView::All;
-                                    cx.notify();
-                                })),
+                            Self::render_rail_button(
+                                "rail-default-group",
+                                IconName::Inbox
+                                    .mono()
+                                    .text_color(cx.theme().muted_foreground.opacity(0.8)),
+                                "默认分组",
+                                Some(ungrouped_count),
+                                is_default_selected,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_default_group = !this.selected_default_group;
+                                this.selected_group_id = None;
+                                this.rail_view = RailView::All;
+                                cx.notify();
+                            })),
                         )
                     }),
             )
@@ -2189,58 +2196,48 @@ impl HomePage {
             .child(
                 v_flex()
                     .flex_shrink_0()
-                    .gap_1()
                     .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                    .gap_0p5()
                     .child(
-                        Button::new("rail-encryption")
-                            .ghost()
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .when(has_master_key, |d| d.bg(cx.theme().success))
-                                            .when(!has_master_key, |d| d.bg(cx.theme().muted)),
-                                    )
-                                    .child(div().text_sm().child(if has_master_key {
-                                        "主密码已解锁"
-                                    } else {
-                                        "解锁主密码"
-                                    })),
-                            )
-                            .tooltip(if has_master_key {
-                                "点击管理主密码"
+                        Self::render_rail_button(
+                            "rail-encryption",
+                            IconName::Key.mono().text_color(if has_master_key {
+                                cx.theme().success.opacity(0.8)
                             } else {
-                                "点击解锁主密码"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_encryption_key_dialog(window, cx);
-                            })),
+                                cx.theme().muted_foreground.opacity(0.8)
+                            }),
+                            if has_master_key {
+                                "主密码已解锁"
+                            } else {
+                                "解锁主密码"
+                            },
+                            None,
+                            false,
+                            cx,
+                        )
+                        .tooltip(if has_master_key {
+                            "点击管理主密码"
+                        } else {
+                            "点击解锁主密码"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_encryption_key_dialog(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("rail-settings")
-                            .ghost()
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(IconName::Settings.mono().with_size(px(15.0)))
-                                    .child(div().text_sm().child("设置")),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_settings_tab(window, cx);
-                            })),
+                        Self::render_rail_button(
+                            "rail-settings",
+                            IconName::Settings
+                                .mono()
+                                .text_color(cx.theme().muted_foreground.opacity(0.8)),
+                            "设置",
+                            None,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_settings_tab(window, cx);
+                        })),
                     ),
             )
     }
@@ -2250,7 +2247,6 @@ impl HomePage {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_proto_all = self.protocol_filter.is_none();
         let is_proto_ssh = self.protocol_filter == Some(ConnectionType::SshSftp);
         let is_proto_jms = self.protocol_filter == Some(ConnectionType::Jms);
         let visible_count = self.visible_connections(cx).len();
@@ -2365,13 +2361,10 @@ impl HomePage {
 
         h_flex()
             .w_full()
-            .h(px(38.0))
-            .px_4()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .h(px(44.0))
+            .px_5()
             .items_center()
-            .gap_2()
+            .gap_3()
             // 本地终端
             .child(
                 Button::new("toolbar-local-term")
@@ -2395,6 +2388,8 @@ impl HomePage {
                         this.show_new_connection_dialog(window, cx);
                     })),
             )
+            // 搜索框靠右：主命令保持在左侧，辅助操作沿同一基线排列。
+            .child(div().flex_1().min_w(px(24.0)))
             // 搜索框（220px 宽度，紧凑型，Ctrl+K 提示）
             .child(
                 h_flex()
@@ -2410,53 +2405,36 @@ impl HomePage {
                             .px_1()
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .border_color(cx.theme().border.opacity(0.35))
                             .text_color(cx.theme().muted_foreground)
                             .text_xs()
                             .child("Ctrl K"),
                     ),
             )
-            // 协议过滤 Chips
+            // 协议过滤：分段控件只有一层底色，选中项成为清晰的前景层。
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("chip-proto-all")
-                            .xsmall()
-                            .when(is_proto_all, |b| b.primary())
-                            .when(!is_proto_all, |b| b.ghost())
-                            .label("全部")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.protocol_filter = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("chip-proto-ssh")
-                            .xsmall()
-                            .when(is_proto_ssh, |b| b.primary())
-                            .when(!is_proto_ssh, |b| b.ghost())
-                            .label("SSH")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.protocol_filter = Some(ConnectionType::SshSftp);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("chip-proto-jms")
-                            .xsmall()
-                            .when(is_proto_jms, |b| b.primary())
-                            .when(!is_proto_jms, |b| b.ghost())
-                            .label("JMS")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.protocol_filter = Some(ConnectionType::Jms);
-                                cx.notify();
-                            })),
-                    ),
+                TabBar::new("home-protocol-filter")
+                    .segmented()
+                    .with_size(Size::XSmall)
+                    .selected_index(if is_proto_ssh {
+                        1
+                    } else if is_proto_jms {
+                        2
+                    } else {
+                        0
+                    })
+                    .child("全部")
+                    .child("SSH")
+                    .child("JMS")
+                    .on_click(cx.listener(|this, ix, _, cx| {
+                        this.protocol_filter = match *ix {
+                            1 => Some(ConnectionType::SshSftp),
+                            2 => Some(ConnectionType::Jms),
+                            _ => None,
+                        };
+                        cx.notify();
+                    })),
             )
-            // 弹性空白
-            .child(div().flex_1())
             // 状态摘要
             .child(
                 div()
@@ -2639,7 +2617,7 @@ impl HomePage {
                                     .h(px(14.0))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(cx.theme().border)
+                                    .border_color(cx.theme().border.opacity(0.35))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2673,7 +2651,7 @@ impl HomePage {
                                 })
                             })
                             .when(current_group_name.is_none(), |h| {
-                                h.text_color(cx.theme().muted)
+                                h.text_color(cx.theme().muted_foreground)
                             })
                             .child(
                                 div()
@@ -2681,7 +2659,7 @@ impl HomePage {
                                     .h(px(14.0))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(cx.theme().border)
+                                    .border_color(cx.theme().border.opacity(0.35))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2714,14 +2692,16 @@ impl HomePage {
                                     });
                                 })
                             })
-                            .when(sel_count == 0, |h| h.text_color(cx.theme().muted))
+                            .when(sel_count == 0, |h| {
+                                h.text_color(cx.theme().muted_foreground)
+                            })
                             .child(
                                 div()
                                     .w(px(14.0))
                                     .h(px(14.0))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(cx.theme().border)
+                                    .border_color(cx.theme().border.opacity(0.35))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2826,7 +2806,7 @@ impl HomePage {
                             .child("⚠ 包含凭据的导出文件含有明文连接密码，请妥善保管。")
                     })
                     .when(!cur_include_pwd, |d| {
-                        d.bg(cx.theme().surface)
+                        d.bg(cx.theme().secondary.opacity(0.24))
                             .text_color(cx.theme().muted_foreground)
                             .text_xs()
                             .child("🛡 已脱敏导出（不含密码 / 私钥口令），文件可安全分享。")
@@ -2879,7 +2859,7 @@ impl HomePage {
             .id("import-modal-overlay")
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x0000008c)) // rgba(0,0,0,0.55)
+            .bg(cx.theme().overlay)
             .flex()
             .items_center()
             .justify_center()
@@ -2890,12 +2870,11 @@ impl HomePage {
                     .max_h(px(600.0))
                     .overflow_hidden()
                     .rounded(px(12.0))
-                    .bg(cx.theme().surface)
+                    .bg(cx.theme().popover)
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .shadow_lg()
+                    .border_color(cx.theme().border.opacity(0.35))
                     .p_5()
-                    .gap_4()
+                    .gap_3()
                     // Header
                     .child(
                         h_flex()
@@ -2903,8 +2882,8 @@ impl HomePage {
                             .items_center()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_base()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_sm()
                                     .text_color(cx.theme().foreground)
                                     .child("导入连接配置"),
                             )
@@ -2930,15 +2909,16 @@ impl HomePage {
                         let v_sample = view.clone();
                         this.child(
                             v_flex()
-                                .gap_4()
+                                .gap_3()
                                 .child(
                                     v_flex()
                                         .items_center()
                                         .justify_center()
                                         .gap_3()
                                         .p_6()
-                                        .border_2()
-                                        .border_color(cx.theme().border)
+                                        .border_1()
+                                        .border_color(cx.theme().border.opacity(0.45))
+                                        .bg(cx.theme().secondary.opacity(0.12))
                                         .rounded(px(10.0))
                                         .child(
                                             div()
@@ -3007,8 +2987,8 @@ impl HomePage {
                                                         .p_2()
                                                         .rounded(px(8.0))
                                                         .border_1()
-                                                        .border_color(cx.theme().success.opacity(0.4))
-                                                        .bg(cx.theme().surface)
+                                                        .border_color(cx.theme().success.opacity(0.25))
+                                                        .bg(cx.theme().success.opacity(0.06))
                                                         .child(
                                                             div()
                                                                 .px_1p5()
@@ -3031,8 +3011,8 @@ impl HomePage {
                                                         .p_2()
                                                         .rounded(px(8.0))
                                                         .border_1()
-                                                        .border_color(cx.theme().warning.opacity(0.4))
-                                                        .bg(cx.theme().surface)
+                                                        .border_color(cx.theme().warning.opacity(0.25))
+                                                        .bg(cx.theme().warning.opacity(0.06))
                                                         .child(
                                                             div()
                                                                 .px_1p5()
@@ -3055,7 +3035,8 @@ impl HomePage {
                                                         .p_2()
                                                         .rounded(px(8.0))
                                                         .border_1()
-                                                        .border_color(cx.theme().border)
+                                                        .border_color(cx.theme().transparent)
+                                                        .bg(cx.theme().secondary.opacity(0.12))
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child(div().text_xs().child("相同"))
                                                         .child(div().text_xs().child(item.item.name.clone()))
@@ -3067,7 +3048,7 @@ impl HomePage {
                                 // Merge strategy radio
                                 .child(
                                     h_flex()
-                                        .gap_4()
+                                        .gap_3()
                                         .items_center()
                                         .text_xs()
                                         .child(
@@ -3088,7 +3069,7 @@ impl HomePage {
                                                         .h(px(14.0))
                                                         .rounded_full()
                                                         .border_1()
-                                                        .border_color(cx.theme().border)
+                                                        .border_color(cx.theme().border.opacity(0.35))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -3116,7 +3097,7 @@ impl HomePage {
                                                         .h(px(14.0))
                                                         .rounded_full()
                                                         .border_1()
-                                                        .border_color(cx.theme().border)
+                                                        .border_color(cx.theme().border.opacity(0.35))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -3395,7 +3376,7 @@ impl HomePage {
                     )
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_sm()
                             .text_color(cx.theme().foreground)
                             .child(group_name),
@@ -3403,10 +3384,11 @@ impl HomePage {
                     .child(
                         div()
                             .px_2()
-                            .rounded_full()
+                            .py_0p5()
+                            .rounded(px(6.0))
                             .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().surface)
+                            .border_color(cx.theme().transparent)
+                            .bg(cx.theme().secondary.opacity(0.24))
                             .text_color(cx.theme().muted_foreground)
                             .text_xs()
                             .child(connections.len().to_string()),

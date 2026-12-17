@@ -2427,7 +2427,7 @@ impl FileManagerPanel {
                         .child(
                             div()
                                 .p_2()
-                                .bg(cx.theme().secondary)
+                                .bg(cx.theme().secondary.opacity(0.24))
                                 .rounded_md()
                                 .text_sm()
                                 .child(conflict_list.clone()),
@@ -3106,7 +3106,7 @@ impl FileManagerPanel {
                     v_flex().gap_2().child(confirm_msg.clone()).child(
                         div()
                             .p_2()
-                            .bg(cx.theme().secondary)
+                            .bg(cx.theme().secondary.opacity(0.24))
                             .rounded_md()
                             .text_sm()
                             .overflow_hidden()
@@ -3234,8 +3234,8 @@ impl FileManagerPanel {
 
         v_flex()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
+            .border_color(cx.theme().border.opacity(0.35))
+            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .h_9()
@@ -3250,7 +3250,9 @@ impl FileManagerPanel {
                             .rounded_md()
                             .p(px(5.))
                             .when(!can_go_back, |el| el.opacity(0.4))
-                            .when(can_go_back, |el| el.hover(|s| s.bg(cx.theme().list_active)))
+                            .when(can_go_back, |el| {
+                                el.hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -3274,7 +3276,7 @@ impl FileManagerPanel {
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
-                            .hover(|s| s.bg(cx.theme().list_active))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -3300,7 +3302,7 @@ impl FileManagerPanel {
                             .p(px(5.))
                             .when(self.is_at_root(), |el| el.opacity(0.4))
                             .when(!self.is_at_root(), |el| {
-                                el.hover(|s| s.bg(cx.theme().list_active))
+                                el.hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -3369,7 +3371,7 @@ impl FileManagerPanel {
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
-                            .hover(|s| s.bg(cx.theme().list_active))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_this, _, _window, cx| {
@@ -3393,7 +3395,7 @@ impl FileManagerPanel {
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
-                            .hover(|s| s.bg(cx.theme().list_active))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -3417,8 +3419,10 @@ impl FileManagerPanel {
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
-                            .hover(|s| s.bg(cx.theme().list_active))
-                            .when(self.show_hidden, |el| el.bg(cx.theme().list_active))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
+                            .when(self.show_hidden, |el| {
+                                el.bg(cx.theme().accent.opacity(0.10))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _window, cx| {
@@ -3445,7 +3449,7 @@ impl FileManagerPanel {
                             .cursor_pointer()
                             .rounded_md()
                             .p(px(5.))
-                            .hover(|s| s.bg(cx.theme().list_active))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_this, _, _window, cx| {
@@ -3474,7 +3478,7 @@ impl FileManagerPanel {
                             .h_7()
                             .px_2()
                             .items_center()
-                            .bg(cx.theme().secondary)
+                            .bg(cx.theme().secondary.opacity(0.24))
                             .rounded_md()
                             .child(
                                 Input::new(&self.path_input)
@@ -3492,10 +3496,10 @@ impl FileManagerPanel {
                             .h_7()
                             .px_2()
                             .items_center()
-                            .bg(cx.theme().secondary)
+                            .bg(cx.theme().secondary.opacity(0.24))
                             .cursor_text()
                             .rounded_md()
-                            .hover(|style| style.bg(cx.theme().list_active))
+                            .hover(|style| style.bg(cx.theme().foreground.opacity(0.05)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_path_editing(window, cx);
                             }))
@@ -3661,8 +3665,8 @@ impl FileManagerPanel {
             .px_1()
             .rounded_sm()
             .border_1()
-            .border_color(cx.theme().border)
-            .hover(|style| style.bg(cx.theme().list_active))
+            .border_color(cx.theme().border.opacity(0.35))
+            .hover(|style| style.bg(cx.theme().foreground.opacity(0.05)))
             .child(
                 h_flex()
                     .flex_1()
@@ -3735,7 +3739,7 @@ impl FileManagerPanel {
             .gap_2()
             .items_center()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().border.opacity(0.35))
             .bg(cx.theme().background)
             .child(
                 Icon::new(IconName::Search)
@@ -3767,8 +3771,8 @@ impl FileManagerPanel {
             .px_2()
             .items_center()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
+            .border_color(cx.theme().border.opacity(0.35))
+            .bg(cx.theme().background)
             .child(self.render_header_cell(&t!("FileManager.name"), SortColumn::Name, true, cx))
             .child(self.render_header_cell(&t!("FileManager.size"), SortColumn::Size, false, cx))
             .child(self.render_header_cell(
@@ -3797,7 +3801,7 @@ impl FileManagerPanel {
             .items_center()
             .gap_0p5()
             .cursor_pointer()
-            .hover(|s| s.bg(cx.theme().list_active))
+            .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _window, cx| {
@@ -3843,7 +3847,7 @@ impl FileManagerPanel {
             .h(px(36.))
             .px_2()
             .items_center()
-            .when(is_selected, |el| el.bg(cx.theme().selection))
+            .when(is_selected, |el| el.bg(cx.theme().accent.opacity(0.09)))
             // 名称列
             .child(
                 h_flex()
@@ -3878,7 +3882,7 @@ impl FileManagerPanel {
             // 大小列
             .child(
                 div()
-                    .w(px(50.))
+                    .w(px(70.))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if is_dir {
@@ -3914,7 +3918,7 @@ impl FileManagerPanel {
                     .child(Icon::new(IconName::Folder1).with_size(Size::Small).mono())
                     .child(div().text_sm().child("..")),
             )
-            .child(div().w(px(50.)))
+            .child(div().w(px(70.)))
             .child(div().w(px(70.)))
     }
 
@@ -4156,8 +4160,8 @@ impl FileManagerPanel {
 
         v_flex()
             .border_t_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
+            .border_color(cx.theme().border.opacity(0.35))
+            .bg(cx.theme().background)
             .px_2()
             .py_1()
             .gap_1()
@@ -4199,7 +4203,7 @@ impl FileManagerPanel {
                                     .cursor_pointer()
                                     .rounded_md()
                                     .p(px(2.))
-                                    .hover(|s| s.bg(cx.theme().list_active))
+                                    .hover(|s| s.bg(cx.theme().foreground.opacity(0.05)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _window, cx| {
@@ -4245,8 +4249,8 @@ impl FileManagerPanel {
 
         h_flex()
             .border_t_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
+            .border_color(cx.theme().border.opacity(0.35))
+            .bg(cx.theme().background)
             .px_2()
             .py_1()
             .gap_2()
@@ -4286,10 +4290,10 @@ impl FileManagerPanel {
             .top_0()
             .left_0()
             .size_full()
-            .bg(gpui::rgba(0x3b82f630))
-            .border_2()
-            .border_color(gpui::rgba(0x3b82f6ff))
-            .rounded_md()
+            .bg(cx.theme().accent.opacity(0.10))
+            .border_1()
+            .border_color(cx.theme().accent.opacity(0.40))
+            .rounded(px(10.0))
             .flex()
             .items_center()
             .justify_center()
@@ -4348,7 +4352,7 @@ impl FileManagerPanel {
                     .cursor_pointer()
                     .px_3()
                     .py_1()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .bg(cx.theme().primary)
                     .text_color(cx.theme().primary_foreground)
                     .text_sm()
@@ -4389,7 +4393,7 @@ impl FileManagerPanel {
                     .cursor_pointer()
                     .px_3()
                     .py_1()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .bg(cx.theme().primary)
                     .text_color(cx.theme().primary_foreground)
                     .text_sm()
@@ -4441,7 +4445,9 @@ impl FileManagerPanel {
                         .flex_1()
                         .relative()
                         // 拖拽上传支持
-                        .drag_over::<ExternalPaths>(|el, _, _, _cx| el.bg(gpui::rgba(0x3b82f620)))
+                        .drag_over::<ExternalPaths>(|el, _, _, cx| {
+                            el.bg(cx.theme().accent.opacity(0.08))
+                        })
                         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                             this.is_dragging_over = false;
                             let file_paths = paths.paths().to_vec();
@@ -4465,7 +4471,7 @@ impl FileManagerPanel {
                                                     return div()
                                                         .id(list_ix)
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                                        .hover(|s| s.bg(cx.theme().foreground.opacity(0.04)))
                                                         .on_double_click(cx.listener(
                                                             move |this, _, _window, cx| {
                                                                 this.go_parent(cx);
@@ -4498,7 +4504,7 @@ impl FileManagerPanel {
                                                 div()
                                                     .id(list_ix)
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                                    .hover(|s| s.bg(cx.theme().foreground.opacity(0.04)))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(

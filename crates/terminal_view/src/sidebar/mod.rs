@@ -573,35 +573,34 @@ impl TerminalSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = self.active_panel == Some(panel);
-        let accent_color = self.colors.accent;
-        let accent_fg = self.colors.accent_foreground;
+        let accent_color = self.colors.accent.opacity(0.13);
+        let icon_color = self.colors.accent;
         let muted_fg = self.colors.muted_foreground;
-        let muted_bg = self.colors.muted;
+        let hover_bg = self.colors.foreground.opacity(0.08);
 
         div()
             .id(SharedString::from(format!("toolbar-btn-{:?}", panel)))
-            .w(px(36.0))
-            .h(px(36.0))
+            .w(px(30.0))
+            .h(px(30.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(7.0))
             .cursor_pointer()
             .when(is_active, |this| this.bg(accent_color))
-            .when(!is_active, |this| this.hover(|s| s.bg(muted_bg)))
+            .hover(|s| s.bg(hover_bg))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.toggle_panel(panel, cx);
             }))
             .child(
                 Icon::new(panel.icon())
-                    .with_size(Size::Medium)
-                    .text_color(if is_active { accent_fg } else { muted_fg }),
+                    .with_size(Size::Small)
+                    .text_color(if is_active { icon_color } else { muted_fg }),
             )
     }
 
     /// 渲染工具栏
     pub fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let border_color = self.colors.border;
         let muted_bg = self.colors.background;
         let has_file_manager = self.file_manager_panel.is_some();
         let has_jms_asset_tree = self.jms_asset_tree_panel.is_some();
@@ -611,30 +610,28 @@ impl TerminalSidebar {
             .w(TOOLBAR_WIDTH)
             .h_full()
             .bg(muted_bg)
-            .border_l_1()
-            .border_color(border_color)
             .items_center()
             .py_2()
-            .gap_1()
+            .gap_2()
             // 折叠按钮放在最上面
             .child(
                 div()
                     .id("sidebar-collapse-btn")
-                    .w(px(36.0))
-                    .h(px(36.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(px(7.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(self.colors.muted))
+                    .hover(|s| s.bg(self.colors.foreground.opacity(0.08)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.toggle_collapsed(cx);
                     }))
                     .child(
                         Icon::new(IconName::ChevronLeft)
-                            .with_size(Size::Medium)
-                            .text_color(gpui::white()),
+                            .with_size(Size::Small)
+                            .text_color(self.colors.muted_foreground),
                     ),
             )
             .child(self.render_toolbar_button(SidebarPanel::Settings, window, cx))
@@ -686,7 +683,7 @@ impl Focusable for TerminalSidebar {
 
 impl Render for TerminalSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border_color = cx.theme().border;
+        let border_color = cx.theme().border.opacity(0.35);
         let bg_color = cx.theme().background;
 
         if self.collapsed {

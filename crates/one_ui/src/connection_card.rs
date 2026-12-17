@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::{
@@ -12,6 +12,9 @@ use gpui_component::{
     v_flex,
 };
 use std::rc::Rc;
+
+mod chrome;
+use chrome::{protocol_color, protocol_display_name};
 
 const CARD_GROUP: &str = "connection-card";
 
@@ -26,9 +29,7 @@ pub enum CardDensity {
 #[derive(IntoElement)]
 pub struct ConnectionCard {
     id: ElementId,
-    #[allow(dead_code)]
     icon: Option<Icon>,
-    icon_bg: Option<Hsla>,
     title: SharedString,
     subtitle: Option<SharedString>,
     team_badge: Option<SharedString>,
@@ -69,7 +70,6 @@ impl ConnectionCard {
         Self {
             id: id.into(),
             icon: Some(icon.into()),
-            icon_bg: None,
             title: title.into(),
             subtitle: None,
             team_badge: None,
@@ -92,11 +92,6 @@ impl ConnectionCard {
             on_connect: None,
             on_toggle_favorite: None,
         }
-    }
-
-    pub fn icon_bg(mut self, bg: impl Into<Hsla>) -> Self {
-        self.icon_bg = Some(bg.into());
-        self
     }
 
     pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
@@ -235,29 +230,32 @@ impl ConnectionCard {
     fn render_grid_card(self, cx: &App) -> Stateful<gpui::Div> {
         let is_checked = self.checked;
         let show_chk = self.show_checkbox || is_checked;
+        let is_fav = self.is_favorite;
+        let on_toggle_favorite = self.on_toggle_favorite;
         let on_check = self.on_check;
         let on_connect = self.on_connect;
-        let on_toggle_favorite = self.on_toggle_favorite;
-        let is_fav = self.is_favorite;
 
         let mut card = v_flex()
             .id(self.id.clone())
             .w_full()
-            .h(px(92.0))
+            .h(px(100.0))
             .rounded(px(10.0))
-            .bg(cx.theme().surface)
-            .px_3()
-            .py_2()
+            .bg(cx.theme().secondary.opacity(0.24))
+            .p_3()
             .border_1()
             .relative()
             .overflow_hidden()
-            .justify_between()
             .group(CARD_GROUP)
+            .border_color(cx.theme().transparent)
             .when(self.selected, |this| {
-                this.border_color(cx.theme().accent).border_l_3()
+                this.bg(cx.theme().accent.opacity(0.09))
+                    .border_color(cx.theme().accent.opacity(0.25))
             })
-            .when(!self.selected, |this| this.border_color(cx.theme().border))
-            .hover(|style| style.border_color(cx.theme().accent))
+            .hover(|style| {
+                style
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .border_color(cx.theme().border.opacity(0.45))
+            })
             .when_some(self.on_click, |this, on_click| {
                 this.cursor_pointer().on_click(move |ev, window, cx| {
                     on_click(ev, window, cx);
@@ -269,222 +267,204 @@ impl ConnectionCard {
                 })
             });
 
-        // Row 1: Checkbox + Online Dot + Title + Fav + Menu
-        let mut row1 = h_flex().items_center().gap_1p5().w_full();
-
-        let chk_id = ElementId::NamedInteger("chk".into(), 1);
-        let check_cb = on_check.clone();
-        row1 = row1.child(
-            div()
-                .flex_shrink_0()
-                .when(!show_chk, |this| {
-                    this.invisible().group_hover(CARD_GROUP, |s| s.visible())
-                })
-                .child(Checkbox::new(chk_id).checked(is_checked).on_click(
-                    move |checked, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(cb) = &check_cb {
-                            cb(*checked, window, cx);
-                        }
-                    },
-                )),
-        );
-
-        // Name
-        let name_el = div()
+        let protocol = self.protocol.unwrap_or_default();
+        let tint = protocol_color(&protocol, &cx.theme());
+        let icon = self
+            .icon
+            .map(|icon| icon.text_color(tint).with_size(px(16.0)));
+        let identity = div()
+            .w(px(32.0))
+            .h(px(32.0))
+            .flex_shrink_0()
+            .rounded(px(9.0))
+            .bg(tint.opacity(0.08))
+            .border_1()
+            .border_color(tint.opacity(0.16))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(icon, |this, icon| this.child(icon));
+        let title = div()
+            .pr_4()
             .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(cx.theme().foreground)
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .flex_1()
-            .min_w_0()
             .child(self.title.clone());
-        row1 = row1.child(name_el);
+        let endpoint = self.endpoint.or(self.subtitle).unwrap_or_default();
+        let subtitle = div()
+            .mt_0p5()
+            .font_family("Consolas")
+            .text_size(px(11.0))
+            .text_color(cx.theme().muted_foreground)
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(endpoint);
+        let content = v_flex().flex_1().min_w_0().child(title).child(subtitle);
+        let top = h_flex()
+            .items_start()
+            .gap_2p5()
+            .w_full()
+            .child(identity)
+            .child(content);
 
-        // Fav star（已收藏 ★ 常显保持状态可见；未收藏 ☆ 仅悬浮显示，点击切换）
+        let mut rail = h_flex()
+            .absolute()
+            .right_1()
+            .top_1()
+            .h(px(24.0))
+            .rounded(px(6.0))
+            .bg(cx.theme().secondary.opacity(0.96))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.4))
+            .px_0p5()
+            .invisible()
+            .group_hover(CARD_GROUP, |s| s.visible())
+            .when(is_fav, |this| this.visible())
+            .when(self.team_badge.is_some(), |this| this.visible())
+            .when(!self.actions.is_empty(), |this| this.visible())
+            .items_center()
+            .gap_0p5();
         if on_toggle_favorite.is_some() {
             let fav_cb = on_toggle_favorite.clone();
-            row1 = row1.child(
-                div()
-                    .id(ElementId::NamedInteger("fav-star".into(), 1))
-                    .text_sm()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .when(is_fav, |d| d.text_color(cx.theme().warning))
-                    .when(!is_fav, |d| {
-                        d.invisible()
+            rail = rail.child(
+                Button::new("card-favorite")
+                    .compact()
+                    .icon(IconName::Star)
+                    .xsmall()
+                    .ghost()
+                    .when(is_fav, |this| this.text_color(cx.theme().warning))
+                    .when(!is_fav, |this| {
+                        this.invisible()
                             .group_hover(CARD_GROUP, |s| s.visible())
-                            .text_color(cx.theme().muted_foreground.opacity(0.55))
-                            .hover(|s| s.text_color(cx.theme().warning))
+                            .text_color(cx.theme().muted_foreground)
                     })
+                    .tooltip(if is_fav { "取消收藏" } else { "收藏" })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         if let Some(cb) = &fav_cb {
                             cb(window, cx);
                         }
-                    })
-                    .child(if is_fav { "★" } else { "☆" }),
+                    }),
             );
         }
-
-        // Team badge (if any)
         if let Some(team_badge) = self.team_badge {
-            row1 = row1.child(
+            rail = rail.child(
                 div()
-                    .flex_shrink_0()
-                    .px_1()
-                    .rounded(px(3.0))
-                    .bg(cx.theme().accent.opacity(0.15))
-                    .text_color(cx.theme().accent)
+                    .px_1p5()
                     .text_xs()
+                    .text_color(cx.theme().accent)
+                    .flex_shrink_0()
                     .child(team_badge),
             );
         }
-
-        // Extra action buttons (e.g. stop port forwarding)
-        if !self.actions.is_empty() {
-            row1 = row1.children(self.actions);
-        }
-
-        // More menu ⋯（仅悬浮显示）
+        rail = rail.children(self.actions);
         if let Some(menu_builder) = self.menu_builder {
-            row1 = row1.child(
-                div()
-                    .ml_auto()
+            rail = rail.child(
+                Button::new(self.menu_id)
+                    .icon(IconName::Ellipsis)
+                    .xsmall()
+                    .ghost()
+                    .tooltip("更多操作")
+                    .dropdown_menu(move |menu, window, cx| menu_builder(menu, window, cx)),
+            );
+        }
+        card = card.child(top).child(rail);
+
+        let mut meta = h_flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground);
+        if !protocol.is_empty() {
+            meta = meta.child(
+                h_flex()
                     .flex_shrink_0()
-                    .invisible()
-                    .group_hover(CARD_GROUP, |s| s.visible())
+                    .items_center()
+                    .gap_1()
+                    .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(tint))
                     .child(
-                        Button::new(self.menu_id)
-                            .icon(IconName::Ellipsis)
-                            .xsmall()
-                            .ghost()
-                            .tooltip("更多操作")
-                            .dropdown_menu(move |menu, window, cx| menu_builder(menu, window, cx)),
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tint)
+                            .child(protocol_display_name(&protocol).to_owned()),
                     ),
             );
         }
-
-        // Row 2: Protocol Badge + user@host:port (monospace)
-        let mut row2 = h_flex().items_center().gap_1p5().w_full().min_w_0();
-
-        if let Some(proto) = self.protocol {
-            let proto_color = match proto.to_uppercase().as_str() {
-                "SSH" | "SFTP" => cx.theme().connection_ssh,
-                "JMS" => cx.theme().connection_jms,
-                "PFD" | "PORTFORWARDING" => cx.theme().connection_port_forwarding,
-                _ => cx.theme().muted_foreground,
-            };
-            row2 = row2.child(
+        if let Some(env) = self.env {
+            meta = meta.child(div().flex_shrink_0().child(env));
+        }
+        for tag in self.tags.into_iter().take(2) {
+            meta = meta.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(proto_color.opacity(0.35))
-                    .bg(proto_color.opacity(0.08))
-                    .text_xs()
-                    .text_color(proto_color)
-                    .flex_shrink_0()
-                    .child(proto),
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(format!("#{tag}")),
             );
         }
-
-        let endpoint_text = self
-            .endpoint
-            .unwrap_or_else(|| self.subtitle.unwrap_or_default());
-        row2 = row2.child(
-            div()
-                .font_family("Consolas")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .flex_1()
-                .min_w_0()
-                .child(endpoint_text),
-        );
-
-        // Row 3: Env Tag + Tags + Last Used
-        let mut row3 = h_flex().items_center().gap_1p5().w_full().min_w_0();
-
-        if let Some(env_str) = self.env {
-            let (border_c, text_c) = match env_str.to_lowercase().as_str() {
-                "dev" => (cx.theme().warning, cx.theme().warning),
-                "prod" => (cx.theme().danger, cx.theme().danger),
-                "test" => (cx.theme().success, cx.theme().success),
-                _ => (cx.theme().border, cx.theme().muted_foreground),
-            };
-            row3 = row3.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(border_c)
-                    .text_color(text_c)
-                    .text_xs()
-                    .flex_shrink_0()
-                    .child(env_str),
-            );
-        }
-
-        for tag in self.tags {
-            row3 = row3.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .text_color(cx.theme().muted_foreground)
-                    .text_xs()
-                    .flex_shrink_0()
-                    .child(tag),
-            );
-        }
-
         if let Some(last_used) = self.last_used {
-            row3 = row3.child(
+            meta = meta.child(
                 div()
                     .ml_auto()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
                     .flex_shrink_0()
-                    .when(on_connect.is_some(), |this| {
-                        this.group_hover(CARD_GROUP, |s| s.invisible())
-                    })
+                    .w(px(72.0))
+                    .text_right()
                     .child(last_used),
             );
         }
+        card = card.child(div().mt_auto().child(meta));
 
-        card = card.child(row1).child(row2).child(row3);
-
-        // Hover: "▶ 连接" 按钮在右下角（悬浮时才出现，平滑替代上次使用时间，消除重叠冲突）
-        if let Some(connect_cb) = on_connect {
-            let connect_btn = div()
-                .absolute()
-                .right_2()
-                .bottom_1p5()
-                .invisible()
-                .group_hover(CARD_GROUP, |s| s.visible())
-                .child(
-                    Button::new("quick-connect-btn")
-                        .xsmall()
-                        .primary()
-                        .label("▶ 连接")
-                        .tooltip("单击直连")
-                        .on_click(move |_, window, cx| {
+        if let Some(check_cb) = on_check {
+            card = card.child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .top_2()
+                    .when(!show_chk, |this| {
+                        this.invisible().group_hover(CARD_GROUP, |s| s.visible())
+                    })
+                    .child(Checkbox::new("chk").checked(is_checked).on_click(
+                        move |checked, window, cx| {
                             cx.stop_propagation();
-                            connect_cb(window, cx);
-                        }),
-                );
-            card = card.child(connect_btn);
+                            check_cb(*checked, window, cx);
+                        },
+                    )),
+            );
         }
-
+        if let Some(connect_cb) = on_connect {
+            card = card.child(
+                div()
+                    .absolute()
+                    .right_1p5()
+                    .bottom_1()
+                    .h(px(24.0))
+                    .px_0p5()
+                    .rounded(px(6.0))
+                    .bg(cx.theme().secondary.opacity(0.96))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.4))
+                    .invisible()
+                    .group_hover(CARD_GROUP, |s| s.visible())
+                    .child(
+                        Button::new("quick-connect-btn")
+                            .compact()
+                            .icon(IconName::ArrowRight)
+                            .xsmall()
+                            .ghost()
+                            .tooltip("连接")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                connect_cb(window, cx);
+                            }),
+                    ),
+            );
+        }
         card
     }
 
@@ -500,8 +480,8 @@ impl ConnectionCard {
             .id(self.id.clone())
             .w_full()
             .h(px(40.0))
-            .rounded(px(8.0))
-            .bg(cx.theme().surface)
+            .rounded(px(6.0))
+            .bg(cx.theme().background)
             .px_3()
             .border_1()
             .items_center()
@@ -509,10 +489,13 @@ impl ConnectionCard {
             .overflow_hidden()
             .group(CARD_GROUP)
             .when(self.selected, |this| {
-                this.border_color(cx.theme().accent).border_l_3()
+                this.bg(cx.theme().accent.opacity(0.09))
+                    .border_color(cx.theme().accent.opacity(0.35))
             })
-            .when(!self.selected, |this| this.border_color(cx.theme().border))
-            .hover(|style| style.border_color(cx.theme().accent))
+            .when(!self.selected, |this| {
+                this.border_color(cx.theme().border.opacity(0.45))
+            })
+            .hover(|style| style.border_color(cx.theme().accent.opacity(0.65)))
             .when_some(self.on_click, |this, on_click| {
                 this.cursor_pointer().on_click(move |ev, window, cx| {
                     on_click(ev, window, cx);
@@ -588,18 +571,8 @@ impl ConnectionCard {
 
         // Col: 协议（固定宽度短标签，跨行对齐）
         if let Some(proto) = self.protocol {
-            let proto_color = match proto.to_uppercase().as_str() {
-                "SSH" | "SFTP" => cx.theme().connection_ssh,
-                "JMS" => cx.theme().connection_jms,
-                "PFD" | "PORTFORWARDING" => cx.theme().connection_port_forwarding,
-                _ => cx.theme().muted_foreground,
-            };
-            let proto_upper = proto.to_uppercase();
-            let proto_short: SharedString = if proto_upper == "PORTFORWARDING" {
-                "PFD".into()
-            } else {
-                proto_upper.clone().into()
-            };
+            let proto_color = protocol_color(&proto, &cx.theme());
+            let proto_short = protocol_display_name(&proto).to_string();
             card = card.child(
                 div()
                     .w(px(44.0))
@@ -608,11 +581,9 @@ impl ConnectionCard {
                     .justify_center()
                     .px_1()
                     .py_0p5()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(proto_color.opacity(0.35))
-                    .bg(proto_color.opacity(0.08))
                     .text_xs()
+                    .font_family("Consolas")
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(proto_color)
                     .overflow_hidden()
                     .text_ellipsis()
@@ -647,7 +618,7 @@ impl ConnectionCard {
             .min_w_0();
 
         if let Some(env_str) = self.env {
-            let (border_c, text_c) = match env_str.to_lowercase().as_str() {
+            let (_, text_c) = match env_str.to_lowercase().as_str() {
                 "dev" => (cx.theme().warning, cx.theme().warning),
                 "prod" => (cx.theme().danger, cx.theme().danger),
                 "test" => (cx.theme().success, cx.theme().success),
@@ -655,11 +626,7 @@ impl ConnectionCard {
             };
             tail = tail.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(border_c)
+                    .px_1()
                     .text_color(text_c)
                     .text_xs()
                     .flex_shrink_0()
@@ -670,11 +637,7 @@ impl ConnectionCard {
         for tag in self.tags {
             tail = tail.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(cx.theme().border)
+                    .px_1()
                     .text_color(cx.theme().muted_foreground)
                     .text_xs()
                     .flex_shrink_0()

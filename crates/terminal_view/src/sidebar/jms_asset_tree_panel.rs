@@ -555,7 +555,7 @@ impl JmsAssetTreePanel {
             .px_2()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().border.opacity(0.35))
             .child(
                 Button::new("jms-back-to-tree-search")
                     .ghost()
@@ -691,8 +691,8 @@ impl JmsAssetTreePanel {
             .w_full()
             .overflow_hidden()
             .cursor_pointer()
-            .rounded(px(4.0))
-            .hover(|style| style.bg(cx.theme().list_hover))
+            .rounded(px(6.0))
+            .hover(|style| style.bg(cx.theme().foreground.opacity(0.05)))
             .child(if !is_asset {
                 Icon::new(if is_expanded {
                     IconName::ChevronDown
@@ -799,12 +799,12 @@ impl JmsAssetTreePanel {
                             .id(gpui::SharedString::from(format!("jms-acct-{}", account.id)))
                             .w_full()
                             .p_2()
-                            .rounded(px(6.0))
-                            .bg(cx.theme().secondary)
+                            .rounded(px(10.0))
+                            .bg(cx.theme().secondary.opacity(0.24))
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .border_color(cx.theme().transparent)
                             .cursor_pointer()
-                            .hover(|style| style.bg(cx.theme().list_hover))
+                            .hover(|style| style.bg(cx.theme().secondary.opacity(0.5)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.handle_account_selected(account_for_click.clone(), window, cx);
                             }))
@@ -829,8 +829,10 @@ impl JmsAssetTreePanel {
                                             div()
                                                 .text_xs()
                                                 .px_1()
-                                                .rounded(px(3.0))
-                                                .bg(cx.theme().accent.opacity(0.2))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(cx.theme().accent.opacity(0.20))
+                                                .bg(cx.theme().accent.opacity(0.08))
                                                 .text_color(cx.theme().accent)
                                                 .child("特权"),
                                         )
@@ -864,11 +866,11 @@ impl Render for JmsAssetTreePanel {
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().border.opacity(0.35))
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .child("JMS 资产"),
                     )
                     .child(
@@ -887,7 +889,7 @@ impl Render for JmsAssetTreePanel {
                     .px_2()
                     .py_2()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().border.opacity(0.35))
                     .child(
                         Input::new(&self.search_input)
                             .w_full()
@@ -902,10 +904,10 @@ impl Render for JmsAssetTreePanel {
                         .mx_2()
                         .my_1()
                         .p_2()
-                        .rounded(px(6.0))
-                        .bg(cx.theme().danger.opacity(0.1))
+                        .rounded(px(8.0))
+                        .bg(cx.theme().danger.opacity(0.08))
                         .border_1()
-                        .border_color(cx.theme().danger)
+                        .border_color(cx.theme().danger.opacity(0.25))
                         .text_xs()
                         .text_color(cx.theme().danger)
                         .child(msg),

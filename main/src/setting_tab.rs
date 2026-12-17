@@ -658,6 +658,8 @@ impl Render for SettingsPanel {
             Settings::new("main-app-settings")
                 .with_size(self.size)
                 .with_group_variant(self.group_variant)
+                .sidebar_width(gpui::px(192.0))
+                .quiet(true)
                 .pages(self.setting_pages(window, cx)),
         )
     }
@@ -855,11 +857,15 @@ impl GlobalProxySettingsView {
         h_flex()
             .gap_3()
             .items_center()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .hover(|this| this.bg(cx.theme().foreground.opacity(0.025)))
             .child(
                 div()
                     .w(gpui::px(120.0))
                     .text_sm()
-                    .text_color(cx.theme().foreground)
+                    .text_color(cx.theme().muted_foreground)
                     .child(label),
             )
             .child(
@@ -969,7 +975,10 @@ impl Render for GlobalProxySettingsView {
             .child(
                 div().flex_1().min_h_0().overflow_y_scrollbar().p_4().child(
                     v_flex()
-                        .gap_4()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(cx.theme().secondary.opacity(0.24))
                         .child(
                             div()
                                 .text_sm()
@@ -1051,7 +1060,7 @@ impl Render for GlobalProxySettingsView {
                     .gap_2()
                     .p_4()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().transparent)
                     .child(
                         Button::new("proxy-test")
                             .small()

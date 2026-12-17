@@ -554,6 +554,12 @@ impl JmsConnectionWindow {
         }
     }
 
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(JmsConnectionEvent::Closed);
+        window.remove_window();
+        cx.notify();
+    }
+
     /// 从全局设置计算 Koko 代理配置(供占位上下文与账号连接复用)
     fn compute_koko_proxy(&self, cx: &mut Context<Self>) -> Option<jms::KokoProxy> {
         if !self.use_local_proxy {
@@ -598,8 +604,9 @@ impl Render for JmsConnectionWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_verifying = self.state == ConnectionState::Verifying;
 
-        div()
+        v_flex()
             .size_full()
+            .min_h_0()
             .track_focus(&self.focus_handle)
             .child(
                 TitleBar::new().child(
@@ -614,7 +621,7 @@ impl Render for JmsConnectionWindow {
                 ),
             )
             .child(
-                div().flex_1().p_6().overflow_y_scrollbar().child(
+                div().flex_1().min_h_0().p_6().overflow_y_scrollbar().child(
                     v_flex()
                         .gap_4()
                         .child(
@@ -627,7 +634,7 @@ impl Render for JmsConnectionWindow {
                                         .rounded(px(8.0))
                                         .bg(cx.theme().danger.opacity(0.1))
                                         .border_1()
-                                        .border_color(cx.theme().danger)
+                                        .border_color(cx.theme().danger.opacity(0.25))
                                         .child(
                                             div()
                                                 .text_sm()
@@ -648,6 +655,16 @@ impl Render for JmsConnectionWindow {
                             ConnectionState::MfaInput => self.render_mfa_form(is_verifying, cx),
                             ConnectionState::LoadingAssetTree => self.render_loading_tree(cx),
                         }),
+                ),
+            )
+            .child(
+                h_flex().flex_shrink_0().justify_end().px_6().py_4().child(
+                    Button::new("cancel-jms-button")
+                        .ghost()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_window(window, cx);
+                        })),
                 ),
             )
     }
@@ -779,7 +796,7 @@ impl JmsConnectionWindow {
                     .rounded(px(8.0))
                     .bg(cx.theme().accent.opacity(0.1))
                     .border_1()
-                    .border_color(cx.theme().accent)
+                    .border_color(cx.theme().accent.opacity(0.25))
                     .child(
                         div()
                             .text_sm()
@@ -838,7 +855,7 @@ impl JmsConnectionWindow {
                     .rounded(px(8.0))
                     .bg(cx.theme().accent.opacity(0.1))
                     .border_1()
-                    .border_color(cx.theme().accent)
+                    .border_color(cx.theme().accent.opacity(0.25))
                     .child(
                         div()
                             .text_sm()

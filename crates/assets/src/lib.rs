@@ -65,6 +65,21 @@ mod tests {
             assert!(!data.is_empty(), "{name}: empty payload");
         }
         let listed = Assets.list("icons/agents").expect("list icons/agents");
-        assert!(listed.len() >= 8, "expected >= 8 agent icons, got {:?}", listed);
+        assert!(
+            listed.len() >= 8,
+            "expected >= 8 agent icons, got {:?}",
+            listed
+        );
+    }
+
+    #[test]
+    fn brand_icon_is_loadable() {
+        use gpui::AssetSource as _;
+        let data = Assets
+            .load("icons/brand.svg")
+            .expect("load brand icon")
+            .expect("brand icon is embedded");
+        assert!(!data.is_empty());
+        assert!(std::str::from_utf8(&data).unwrap().contains("<svg"));
     }
 }

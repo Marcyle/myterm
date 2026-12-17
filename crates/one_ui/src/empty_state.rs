@@ -1,10 +1,10 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Animation, AnimationExt, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
-    Window, div,
+    Window, div, px,
 };
 use gpui_component::animation::{DURATION_SLOW, easing_decelerate};
-use gpui_component::{ActiveTheme, Icon, button::Button, v_flex};
+use gpui_component::{ActiveTheme, Icon, Sizable, button::Button, v_flex};
 
 /// 空状态组件，用于列表/网格无数据时的占位。
 #[derive(IntoElement)]
@@ -52,24 +52,30 @@ impl RenderOnce for EmptyState {
             .when_some(self.icon, |this, icon| {
                 this.child(
                     div()
-                        .p_3()
-                        .rounded_xl()
-                        .bg(cx.theme().surface_elevated)
-                        .child(icon.size_8().text_color(cx.theme().muted_foreground)),
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(cx.theme().accent.opacity(0.16))
+                        .bg(cx.theme().accent.opacity(0.08))
+                        .child(icon.with_size(px(22.0)).text_color(cx.theme().accent)),
                 )
             })
             .child(
                 div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().text_primary)
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
                     .child(self.title),
             )
             .when_some(self.description, |this, description| {
                 this.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().text_secondary)
+                        .text_color(cx.theme().muted_foreground)
                         .child(description),
                 )
             })

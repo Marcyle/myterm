@@ -1,4 +1,4 @@
-use gpui::{AnyView, AnyWindowHandle, AppContext, Context, Entity, Window};
+use gpui::{AnyView, AnyWindowHandle, AppContext, Context, Entity, Window, px, size};
 use one_core::storage::ConnectionType;
 use port_forwarding_view::{PortForwardingFormWindow, PortForwardingFormWindowConfig};
 use terminal_view::{SshFormWindow, SshFormWindowConfig};
@@ -31,14 +31,24 @@ impl NewConnectionFormPage for NewConnectionKind {
         window: &mut Window,
         cx: &mut Context<NewConnectionWindow>,
     ) -> NewConnectionFormResult {
-        match self {
+        let window_size = match self {
+            Self::Ssh => size(px(700.0), px(480.0)),
+            Self::Jms => size(px(800.0), px(600.0)),
+            Self::PortForwarding => size(px(700.0), px(520.0)),
+        };
+
+        let result = match self {
             Self::Ssh => build_ssh_form(parent, window, cx),
             Self::Jms => NewConnectionFormResult::Form(
                 cx.new(|cx| JmsConnectionWindow::new(parent, window, cx))
                     .into(),
             ),
             Self::PortForwarding => build_port_forwarding_form(parent, window, cx),
+        };
+        if matches!(result, NewConnectionFormResult::Form(_)) {
+            window.resize(window_size);
         }
+        result
     }
 }
 

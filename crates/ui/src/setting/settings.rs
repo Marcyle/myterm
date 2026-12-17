@@ -28,6 +28,7 @@ use rust_i18n::t;
 pub struct Settings {
     id: ElementId,
     pages: Vec<SettingPage>,
+    quiet: bool,
     group_variant: GroupBoxVariant,
     size: Size,
     sidebar_width: Pixels,
@@ -42,6 +43,7 @@ impl Settings {
         Self {
             id: id.into(),
             pages: vec![],
+            quiet: false,
             group_variant: GroupBoxVariant::default(),
             size: Size::default(),
             sidebar_width: px(250.0),
@@ -66,6 +68,12 @@ impl Settings {
     /// Add pages to the settings.
     pub fn pages(mut self, pages: impl IntoIterator<Item = SettingPage>) -> Self {
         self.pages.extend(pages);
+        self
+    }
+
+    /// Use the quieter settings navigation and group surface treatment.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
         self
     }
 
@@ -171,52 +179,57 @@ impl Settings {
                     .prefix(IconName::Search),
             )
             .child(
-                SidebarMenu::new().children(pages.iter().enumerate().map(|(page_ix, page)| {
-                    let is_page_active =
-                        selected_index.page_ix == page_ix && selected_index.group_ix.is_none();
-                    SidebarMenuItem::new(page.title.clone())
-                        .default_open(page.default_open)
-                        .active(is_page_active)
-                        .on_click({
-                            let state = state.clone();
-                            move |_, _, cx| {
-                                state.update(cx, |state, cx| {
-                                    state.selected_index = SelectIndex {
-                                        page_ix,
-                                        ..Default::default()
-                                    };
-                                    cx.notify();
-                                })
-                            }
-                        })
-                        .when(page.groups.len() > 1, |this| {
-                            this.children(
-                                page.groups
-                                    .iter()
-                                    .filter(|g| g.title.is_some())
-                                    .enumerate()
-                                    .map(|(group_ix, group)| {
-                                        let is_active = selected_index.page_ix == page_ix
-                                            && selected_index.group_ix == Some(group_ix);
-                                        let title = group.title.clone().unwrap_or_default();
+                SidebarMenu::new()
+                    .quiet(self.quiet)
+                    .children(pages.iter().enumerate().map(|(page_ix, page)| {
+                        let is_page_active =
+                            selected_index.page_ix == page_ix && selected_index.group_ix.is_none();
+                        SidebarMenuItem::new(page.title.clone())
+                            .default_open(page.default_open)
+                            .active(is_page_active)
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    state.update(cx, |state, cx| {
+                                        state.selected_index = SelectIndex {
+                                            page_ix,
+                                            ..Default::default()
+                                        };
+                                        cx.notify();
+                                    })
+                                }
+                            })
+                            .when(page.groups.len() > 1, |this| {
+                                this.children(
+                                    page.groups
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, g)| g.title.is_some())
+                                        .map(|(group_ix, group)| {
+                                            let is_active = selected_index.page_ix == page_ix
+                                                && selected_index.group_ix == Some(group_ix);
+                                            let title = group.title.clone().unwrap_or_default();
 
-                                        SidebarMenuItem::new(title).active(is_active).on_click({
-                                            let state = state.clone();
-                                            move |_, _, cx| {
-                                                state.update(cx, |state, cx| {
-                                                    state.selected_index = SelectIndex {
-                                                        page_ix,
-                                                        group_ix: Some(group_ix),
-                                                    };
-                                                    state.deferred_scroll_group_ix = Some(group_ix);
-                                                    cx.notify();
-                                                })
-                                            }
-                                        })
-                                    }),
-                            )
-                        })
-                })),
+                                            SidebarMenuItem::new(title).active(is_active).on_click(
+                                                {
+                                                    let state = state.clone();
+                                                    move |_, _, cx| {
+                                                        state.update(cx, |state, cx| {
+                                                            state.selected_index = SelectIndex {
+                                                                page_ix,
+                                                                group_ix: Some(group_ix),
+                                                            };
+                                                            state.deferred_scroll_group_ix =
+                                                                Some(group_ix);
+                                                            cx.notify();
+                                                        })
+                                                    }
+                                                },
+                                            )
+                                        }),
+                                )
+                            })
+                    })),
             )
     }
 }
@@ -243,6 +256,8 @@ pub struct RenderOptions {
     pub item_ix: usize,
     pub size: Size,
     pub group_variant: GroupBoxVariant,
+    pub quiet: bool,
+    pub is_last: bool,
     pub layout: Axis,
 }
 
@@ -276,6 +291,8 @@ impl RenderOnce for Settings {
             item_ix: 0,
             size: self.size,
             group_variant: self.group_variant,
+            quiet: self.quiet,
+            is_last: false,
             layout: Axis::Horizontal,
         };
 

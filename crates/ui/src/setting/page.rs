@@ -136,29 +136,61 @@ impl SettingPage {
             .size_full()
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_3()
+                    .px_5()
+                    .map(|this| {
+                        if options.quiet {
+                            this.pt_4().pb_3().gap_1p5()
+                        } else {
+                            this.p_4().gap_3()
+                        }
+                    })
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(if options.quiet {
+                        cx.theme().transparent
+                    } else {
+                        cx.theme().border
+                    })
                     .refine_style(&self.header_style)
-                    .child(h_flex().justify_between().child(self.title.clone()).when(
-                        self.is_resettable(cx),
-                        |this| {
-                            this.child(
-                                Button::new("reset")
-                                    .icon(IconName::Undo2)
-                                    .ghost()
-                                    .small()
-                                    .tooltip(t!("Settings.Reset All"))
-                                    .on_click({
-                                        let page = self.clone();
-                                        move |_, window, cx| {
-                                            page.reset_all(window, cx);
-                                        }
-                                    }),
-                            )
-                        },
-                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(if options.quiet {
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(
+                                        crate::Icon::from(IconName::Settings)
+                                            .with_size(px(16.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child(self.title.clone()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().child(self.title.clone()).into_any_element()
+                            })
+                            .when(self.is_resettable(cx), |this| {
+                                this.child(
+                                    Button::new("reset")
+                                        .icon(IconName::Undo2)
+                                        .ghost()
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .tooltip(t!("Settings.Reset All"))
+                                        .on_click({
+                                            let page = self.clone();
+                                            move |_, window, cx| {
+                                                page.reset_all(window, cx);
+                                            }
+                                        }),
+                                )
+                            }),
+                    )
                     .when_some(self.description.clone(), |this, description| {
                         this.child(
                             Label::new(description)
@@ -169,7 +201,7 @@ impl SettingPage {
             )
             .child(
                 div()
-                    .px_4()
+                    .px_5()
                     .relative()
                     .flex_1()
                     .w_full()
@@ -179,8 +211,12 @@ impl SettingPage {
                             let options = *options;
                             move |group_ix, window, cx| {
                                 let group = groups[group_ix].clone();
+                                let group = if options.quiet {
+                                    group.py_2()
+                                } else {
+                                    group.py_4()
+                                };
                                 group
-                                    .py_4()
                                     .render(
                                         &query,
                                         &RenderOptions {

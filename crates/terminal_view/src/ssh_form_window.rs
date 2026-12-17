@@ -932,14 +932,19 @@ impl SshFormWindow {
         window.remove_window();
     }
 
-    fn render_form_row(&self, label: &str, child: impl IntoElement) -> impl IntoElement {
+    fn render_form_row(&self, label: &str, child: impl IntoElement, cx: &App) -> impl IntoElement {
         h_flex()
             .gap_3()
             .items_center()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .hover(|this| this.bg(cx.theme().foreground.opacity(0.025)))
             .child(
                 div()
                     .w(px(100.0))
                     .text_sm()
+                    .text_color(cx.theme().muted_foreground)
                     .text_right()
                     .child(label.to_string()),
             )
@@ -952,10 +957,10 @@ impl SshFormWindow {
 
         v_flex()
             .gap_2()
-            .child(self.render_form_row(&t!("SSH.name"), Input::new(&self.name_input)))
-            .child(self.render_form_row(&t!("SSH.host"), Input::new(&self.host_input)))
-            .child(self.render_form_row(&t!("SSH.port"), Input::new(&self.port_input)))
-            .child(self.render_form_row(&t!("SSH.username"), Input::new(&self.username_input)))
+            .child(self.render_form_row(&t!("SSH.name"), Input::new(&self.name_input), cx))
+            .child(self.render_form_row(&t!("SSH.host"), Input::new(&self.host_input), cx))
+            .child(self.render_form_row(&t!("SSH.port"), Input::new(&self.port_input), cx))
+            .child(self.render_form_row(&t!("SSH.username"), Input::new(&self.username_input), cx))
             .child(
                 self.render_form_row(
                     &t!("SSH.auth_method"),
@@ -997,21 +1002,26 @@ impl SshFormWindow {
                                     cx.notify();
                                 })),
                         ),
+                    cx,
                 ),
             )
             .when(auth_method == AuthMethodSelection::Password, |this| {
                 this.child(self.render_form_row(
                     &t!("SSH.password"),
                     Input::new(&self.password_input).mask_toggle(),
+                    cx,
                 ))
             })
             .when(auth_method == AuthMethodSelection::PrivateKey, |this| {
-                this.child(
-                    self.render_form_row(&t!("SSH.key_path"), Input::new(&self.key_path_input)),
-                )
+                this.child(self.render_form_row(
+                    &t!("SSH.key_path"),
+                    Input::new(&self.key_path_input),
+                    cx,
+                ))
                 .child(self.render_form_row(
                     &t!("SSH.passphrase"),
                     Input::new(&self.passphrase_input).mask_toggle(),
+                    cx,
                 ))
             })
             .when(auth_method == AuthMethodSelection::AutoPublicKey, |this| {
@@ -1027,6 +1037,7 @@ impl SshFormWindow {
             .child(self.render_form_row(
                 &t!("SSH.workspace"),
                 Select::new(&self.workspace_select).w_full(),
+                cx,
             ))
     }
 
@@ -1037,10 +1048,13 @@ impl SshFormWindow {
             .child(self.render_form_row(
                 &t!("SSH.default_directory"),
                 Input::new(&self.default_directory_input),
+                cx,
             ))
-            .child(
-                self.render_form_row(&t!("SSH.init_script"), Input::new(&self.init_script_input)),
-            )
+            .child(self.render_form_row(
+                &t!("SSH.init_script"),
+                Input::new(&self.init_script_input),
+                cx,
+            ))
             .child(
                 self.render_form_row(
                     &t!("SSH.disable_shell_integration"),
@@ -1061,6 +1075,7 @@ impl SshFormWindow {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!("SSH.disable_shell_integration_desc").to_string()),
                         ),
+                    cx,
                 ),
             )
     }
@@ -1084,18 +1099,24 @@ impl SshFormWindow {
                             }
                             cx.notify();
                         })),
+                    cx,
                 ),
             )
             .when(enable_jump, |this| {
-                this.child(
-                    self.render_form_row(&t!("SSH.jump_host"), Input::new(&self.jump_host_input)),
-                )
-                .child(
-                    self.render_form_row(&t!("SSH.jump_port"), Input::new(&self.jump_port_input)),
-                )
+                this.child(self.render_form_row(
+                    &t!("SSH.jump_host"),
+                    Input::new(&self.jump_host_input),
+                    cx,
+                ))
+                .child(self.render_form_row(
+                    &t!("SSH.jump_port"),
+                    Input::new(&self.jump_port_input),
+                    cx,
+                ))
                 .child(self.render_form_row(
                     &t!("SSH.jump_username"),
                     Input::new(&self.jump_username_input),
+                    cx,
                 ))
                 .child(
                     self.render_form_row(
@@ -1138,12 +1159,14 @@ impl SshFormWindow {
                                         cx.notify();
                                     })),
                             ),
+                        cx,
                     ),
                 )
                 .when(jump_auth_method == AuthMethodSelection::Password, |this| {
                     this.child(self.render_form_row(
                         &t!("SSH.jump_password"),
                         Input::new(&self.jump_password_input).mask_toggle(),
+                        cx,
                     ))
                 })
                 .when(
@@ -1152,10 +1175,12 @@ impl SshFormWindow {
                         this.child(self.render_form_row(
                             &t!("SSH.jump_key_path"),
                             Input::new(&self.jump_key_path_input),
+                            cx,
                         ))
                         .child(self.render_form_row(
                             &t!("SSH.jump_passphrase"),
                             Input::new(&self.jump_passphrase_input).mask_toggle(),
+                            cx,
                         ))
                     },
                 )
@@ -1208,6 +1233,7 @@ impl SshFormWindow {
                                 self.render_form_row(
                                     &mfa_prompt_label(&input.prompt.prompt),
                                     input_element,
+                                    cx,
                                 )
                                 .into_any_element()
                             })),
@@ -1232,6 +1258,7 @@ impl SshFormWindow {
                             this.enable_proxy = !this.enable_proxy;
                             cx.notify();
                         })),
+                    cx,
                 ),
             )
             .when(enable_proxy, |this| {
@@ -1258,48 +1285,60 @@ impl SshFormWindow {
                                         cx.notify();
                                     })),
                             ),
+                        cx,
                     ),
                 )
-                .child(
-                    self.render_form_row(&t!("SSH.proxy_host"), Input::new(&self.proxy_host_input)),
-                )
-                .child(
-                    self.render_form_row(&t!("SSH.proxy_port"), Input::new(&self.proxy_port_input)),
-                )
+                .child(self.render_form_row(
+                    &t!("SSH.proxy_host"),
+                    Input::new(&self.proxy_host_input),
+                    cx,
+                ))
+                .child(self.render_form_row(
+                    &t!("SSH.proxy_port"),
+                    Input::new(&self.proxy_port_input),
+                    cx,
+                ))
                 .child(self.render_form_row(
                     &t!("SSH.proxy_username"),
                     Input::new(&self.proxy_username_input),
+                    cx,
                 ))
                 .child(self.render_form_row(
                     &t!("SSH.proxy_password"),
                     Input::new(&self.proxy_password_input).mask_toggle(),
+                    cx,
                 ))
             })
     }
 
     /// 渲染高级设置标签页
-    fn render_advanced_tab(&self) -> impl IntoElement {
+    fn render_advanced_tab(&self, cx: &App) -> impl IntoElement {
         v_flex()
             .gap_2()
             .child(self.render_form_row(
                 &t!("SSH.connect_timeout"),
                 Input::new(&self.connect_timeout_input),
+                cx,
             ))
             .child(self.render_form_row(
                 &t!("SSH.keepalive_interval"),
                 Input::new(&self.keepalive_interval_input),
+                cx,
             ))
             .child(self.render_form_row(
                 &t!("SSH.keepalive_max"),
                 Input::new(&self.keepalive_max_input),
+                cx,
             ))
     }
 
     /// 渲染其他设置标签页
-    fn render_other_tab(&self) -> impl IntoElement {
-        v_flex()
-            .gap_2()
-            .child(self.render_form_row(&t!("SSH.remark"), Input::new(&self.remark_input)))
+    fn render_other_tab(&self, cx: &App) -> impl IntoElement {
+        v_flex().gap_2().child(self.render_form_row(
+            &t!("SSH.remark"),
+            Input::new(&self.remark_input),
+            cx,
+        ))
     }
 }
 
@@ -1340,8 +1379,8 @@ impl Render for SshFormWindow {
         };
 
         v_flex()
-            .justify_center()
             .size_full()
+            .min_h_0()
             .bg(cx.theme().background)
             .child(
                 TitleBar::new().child(
@@ -1360,7 +1399,7 @@ impl Render for SshFormWindow {
                 div().flex().justify_center().px_3().pt_2().child(
                     TabBar::new("ssh-form-tabs")
                         .with_size(Size::Small)
-                        .underline()
+                        .segmented()
                         .selected_index(active_tab)
                         .on_click(cx.listener(|this, ix: &usize, _, cx| {
                             this.active_tab = *ix;
@@ -1386,10 +1425,13 @@ impl Render for SshFormWindow {
                         1 => self.render_init_tab(cx).into_any_element(),
                         2 => self.render_jump_server_tab(cx).into_any_element(),
                         3 => self.render_proxy_tab(cx).into_any_element(),
-                        4 => self.render_advanced_tab().into_any_element(),
-                        5 => self.render_other_tab().into_any_element(),
+                        4 => self.render_advanced_tab(cx).into_any_element(),
+                        5 => self.render_other_tab(cx).into_any_element(),
                         _ => div().into_any_element(),
-                    }),
+                    })
+                    .p_2()
+                    .rounded(px(10.0))
+                    .bg(cx.theme().secondary.opacity(0.24)),
             )
             // 测试结果
             .when_some(test_result_element, |this, elem| {
@@ -1403,7 +1445,7 @@ impl Render for SshFormWindow {
                     .px_6()
                     .py_4()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().transparent)
                     .child(
                         Button::new("cancel")
                             .small()
@@ -1415,7 +1457,8 @@ impl Render for SshFormWindow {
                     .child(
                         Button::new("test")
                             .small()
-                            .outline()
+                            .ghost()
+                            .ml_auto()
                             .label(if is_testing {
                                 t!("Connection.testing").to_string()
                             } else {

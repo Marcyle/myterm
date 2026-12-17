@@ -3,7 +3,7 @@ use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::{ActiveTheme, Icon, InteractiveElementExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, InteractiveElementExt, Sizable, h_flex, v_flex};
 use std::rc::Rc;
 
 const CARD_GROUP: &str = "kind-card";
@@ -66,25 +66,23 @@ impl RenderOnce for KindCard {
             .id(self.id)
             .justify_center()
             .w_full()
-            .h(px(112.0))
-            .rounded_lg()
-            .bg(cx.theme().surface)
+            .h(px(104.0))
+            .rounded(px(10.0))
+            .bg(cx.theme().secondary.opacity(0.24))
             .p_3()
             .border_1()
             .relative()
             .overflow_hidden()
-            .shadow_sm()
             .group(CARD_GROUP)
+            .border_color(cx.theme().transparent)
             .when(self.selected, |this| {
-                this.border_color(cx.theme().list_active_border)
-                    .shadow_lg()
-                    .border_l_3()
+                this.bg(cx.theme().accent.opacity(0.09))
+                    .border_color(cx.theme().accent.opacity(0.25))
             })
-            .when(!self.selected, |this| this.border_color(cx.theme().border))
             .hover(|style| {
                 style
-                    .shadow_lg()
-                    .border_color(cx.theme().list_active_border)
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .border_color(cx.theme().border.opacity(0.45))
             })
             .when_some(self.on_click.clone(), |this, on_click| {
                 this.cursor_pointer().on_click(move |ev, window, cx| {
@@ -103,14 +101,16 @@ impl RenderOnce for KindCard {
                     .w_full()
                     .child(
                         div()
-                            .w(px(48.0))
-                            .h(px(48.0))
-                            .rounded(px(8.0))
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .rounded(px(9.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(cx.theme().surface_elevated)
-                            .child(self.icon),
+                            .bg(cx.theme().accent.opacity(0.08))
+                            .border_1()
+                            .border_color(cx.theme().accent.opacity(0.16))
+                            .child(self.icon.with_size(px(16.0)).text_color(cx.theme().accent)),
                     )
                     .child(
                         v_flex()
@@ -120,8 +120,8 @@ impl RenderOnce for KindCard {
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().text_primary)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
@@ -130,7 +130,7 @@ impl RenderOnce for KindCard {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().text_secondary)
+                                    .text_color(cx.theme().muted_foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()

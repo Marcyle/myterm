@@ -53,12 +53,20 @@ impl PortForwardingFormWindow {
         &self,
         label: impl Into<String>,
         child: impl IntoElement,
+        color: gpui::Hsla,
     ) -> impl IntoElement {
         let label = label.into();
         h_flex()
             .gap_3()
             .items_center()
-            .child(div().w(px(110.0)).text_sm().text_right().child(label))
+            .child(
+                div()
+                    .w(px(110.0))
+                    .text_sm()
+                    .text_color(color)
+                    .text_right()
+                    .child(label),
+            )
             .child(div().flex_1().child(child))
     }
 
@@ -74,63 +82,76 @@ impl PortForwardingFormWindow {
         )
     }
 
-    fn render_content(
-        &self,
-        kind: PortForwardingKind,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_content(&self, kind: PortForwardingKind, cx: &mut Context<Self>) -> impl IntoElement {
+        let label_color = cx.theme().muted_foreground;
         div()
             .id("forwarding-port-form-content")
             .flex_1()
-            .p_3()
+            .p_4()
             .overflow_y_scroll()
             .child(
                 v_flex()
-                    .gap_2()
-                    .child(self.render_row(
-                        t!("PortForwarding.name").to_string(),
-                        Input::new(&self.name_input),
-                    ))
-                    .child(self.render_ssh_select())
-                    .child(self.render_row(
-                        t!("PortForwarding.kind").to_string(),
-                        Select::new(&self.kind_select).w_full(),
-                    ))
-                    .child(self.render_row(
-                        t!("PortForwarding.bind_host").to_string(),
-                        Input::new(&self.bind_host_input),
-                    ))
-                    .child(self.render_row(
-                        t!("PortForwarding.bind_port").to_string(),
-                        Input::new(&self.bind_port_input),
-                    ))
-                    .when(kind == PortForwardingKind::Local, |form| {
-                        form.child(self.render_row(
-                            t!("PortForwarding.target_host").to_string(),
-                            Input::new(&self.target_host_input),
-                        ))
-                        .child(self.render_row(
-                            t!("PortForwarding.target_port").to_string(),
-                            Input::new(&self.target_port_input),
-                        ))
-                    })
-                    .child(self.render_row(
-                        t!("PortForwarding.workspace").to_string(),
-                        Select::new(&self.workspace_select).w_full(),
-                    ))
-                    .child(self.render_row(
-                        t!("PortForwarding.remark").to_string(),
-                        Input::new(&self.remark_input),
-                    )),
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(cx.theme().secondary.opacity(0.24))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(self.render_row(
+                                t!("PortForwarding.name").to_string(),
+                                Input::new(&self.name_input),
+                                label_color,
+                            ))
+                            .child(self.render_ssh_select(label_color))
+                            .child(self.render_row(
+                                t!("PortForwarding.kind").to_string(),
+                                Select::new(&self.kind_select).w_full(),
+                                label_color,
+                            ))
+                            .child(self.render_row(
+                                t!("PortForwarding.bind_host").to_string(),
+                                Input::new(&self.bind_host_input),
+                                label_color,
+                            ))
+                            .child(self.render_row(
+                                t!("PortForwarding.bind_port").to_string(),
+                                Input::new(&self.bind_port_input),
+                                label_color,
+                            ))
+                            .when(kind == PortForwardingKind::Local, |form| {
+                                form.child(self.render_row(
+                                    t!("PortForwarding.target_host").to_string(),
+                                    Input::new(&self.target_host_input),
+                                    label_color,
+                                ))
+                                .child(self.render_row(
+                                    t!("PortForwarding.target_port").to_string(),
+                                    Input::new(&self.target_port_input),
+                                    label_color,
+                                ))
+                            })
+                            .child(self.render_row(
+                                t!("PortForwarding.workspace").to_string(),
+                                Select::new(&self.workspace_select).w_full(),
+                                label_color,
+                            ))
+                            .child(self.render_row(
+                                t!("PortForwarding.remark").to_string(),
+                                Input::new(&self.remark_input),
+                                label_color,
+                            )),
+                    ),
             )
     }
 
-    fn render_ssh_select(&self) -> impl IntoElement {
+    fn render_ssh_select(&self, label_color: gpui::Hsla) -> impl IntoElement {
         self.render_row(
             t!("PortForwarding.ssh_connection").to_string(),
             Select::new(&self.ssh_select)
                 .placeholder(t!("PortForwarding.ssh_connection_placeholder"))
                 .w_full(),
+            label_color,
         )
     }
 
@@ -141,7 +162,7 @@ impl PortForwardingFormWindow {
             .px_6()
             .py_4()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().transparent)
             .child(
                 Button::new("forwarding-cancel")
                     .small()

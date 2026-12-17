@@ -1603,14 +1603,16 @@ impl TabContainer {
         let view = cx.entity();
 
         let theme = cx.theme();
-        let bg_color = self.tab_bar_bg_color.unwrap_or(theme.tab);
+        let bg_color = self.tab_bar_bg_color.unwrap_or(theme.title_bar);
         let border_color = self.tab_bar_border_color.unwrap_or(theme.border);
-        let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.tab_active);
+        let active_tab_color = self.active_tab_bg_color.unwrap_or(theme.background);
+        let active_border_color = theme.border.opacity(0.65);
+        let active_text_color = theme.foreground;
         let hover_tab_color = self
             .inactive_tab_hover_color
-            .unwrap_or(theme.tab.opacity(0.8));
-        let inactive_tab_color = self.inactive_tab_bg_color.unwrap_or(theme.tab.opacity(0.5));
-        let text_color = self.tab_text_color.unwrap_or(theme.tab_foreground);
+            .unwrap_or(theme.secondary.opacity(0.4));
+        let inactive_tab_color = self.inactive_tab_bg_color.unwrap_or(theme.transparent);
+        let inactive_text_color = theme.muted_foreground;
         let close_btn_color = self
             .tab_close_button_color
             .unwrap_or(theme.muted_foreground);
@@ -1711,7 +1713,11 @@ impl TabContainer {
                         .when(!is_macos, |el| el.ml(left_padding))
                         .when_some(top_padding, |el, padding| el.mt(padding))
                         .rounded(px(6.0))
-                        .when(is_pinned_active, |el| el.bg(active_tab_color))
+                        .when(is_pinned_active, |el| {
+                            el.bg(active_tab_color)
+                                .border_1()
+                                .border_color(active_border_color)
+                        })
                         .when(!is_pinned_active, |el| {
                             el.hover(move |style| style.bg(hover_tab_color))
                                 .bg(inactive_tab_color)
@@ -1730,7 +1736,11 @@ impl TabContainer {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_sm()
-                                .text_color(text_color)
+                                .text_color(if is_pinned_active {
+                                    active_text_color
+                                } else {
+                                    inactive_text_color
+                                })
                                 .text_ellipsis()
                                 .child(pinned_title.to_string()),
                         ),
@@ -1830,7 +1840,11 @@ impl TabContainer {
                             .w(tab_width)
                             .px_3()
                             .rounded(px(6.0))
-                            .when(is_active, |el| el.bg(active_tab_color))
+                            .when(is_active, |el| {
+                                el.bg(active_tab_color)
+                                    .border_1()
+                                    .border_color(active_border_color)
+                            })
                             .when(!is_active, |el| {
                                 el.hover(move |style| style.bg(hover_tab_color))
                                     .bg(inactive_tab_color)
@@ -1883,7 +1897,11 @@ impl TabContainer {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_sm()
-                                    .text_color(text_color)
+                                    .text_color(if is_active {
+                                        active_text_color
+                                    } else {
+                                        inactive_text_color
+                                    })
                                     .text_ellipsis()
                                     .font_weight(font_weight)
                                     .child(title_clone.to_string()),
@@ -1902,7 +1920,9 @@ impl TabContainer {
                                         .cursor_pointer()
                                         .text_color(close_btn_color)
                                         .hover(|style| {
-                                            style.bg(gpui::rgb(0x5a5a5a)).text_color(text_color)
+                                            style
+                                                .bg(cx.theme().secondary.opacity(0.7))
+                                                .text_color(active_text_color)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -2229,7 +2249,7 @@ impl Focusable for TabContainer {
 impl Render for TabContainer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
-        let border_color = cx.theme().border;
+        let border_color = cx.theme().border.opacity(0.35);
 
         div()
             .id("tab-container")

@@ -1,7 +1,7 @@
 use gpui::{
     AnyView, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, SharedString, Styled,
-    Window, actions, div, px,
+    Window, actions, div, px, size,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, TitleBar,
@@ -92,7 +92,9 @@ impl NewConnectionWindow {
         }
     }
 
-    fn go_back_to_selection(&mut self, cx: &mut Context<Self>) {
+    fn go_back_to_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (width, height) = one_core::popup_window::PopupWindowOptions::selection_size();
+        window.resize(size(px(width), px(height)));
         self.form = None;
         cx.notify();
     }
@@ -154,7 +156,7 @@ impl NewConnectionWindow {
             .flex_1()
             .h_full()
             .overflow_y_scrollbar()
-            .bg(cx.theme().muted)
+            .bg(cx.theme().background)
             .p_6()
             .gap_4()
             .child(
@@ -209,7 +211,7 @@ impl NewConnectionWindow {
             .gap_2()
             .p_4()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().transparent)
             .child(
                 Button::new("cancel-new-connection")
                     .small()
@@ -236,10 +238,10 @@ impl NewConnectionWindow {
             div().absolute().left(px(16.0)).bottom(px(16.0)).child(
                 Button::new("back-to-new-connection-kind")
                     .small()
-                    .outline()
+                    .ghost()
                     .label(t!("Common.previous").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.go_back_to_selection(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go_back_to_selection(window, cx);
                     })),
             ),
         )

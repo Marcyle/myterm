@@ -134,9 +134,7 @@ impl SettingsPanel {
         let mut fonts: Vec<SharedString> = crate::theme::available_terminal_fonts(cx);
         let current_font = initial_font_family.to_string();
         // 当前配置值不在枚举结果里（字体已卸载 / 列表为空）时也保留，避免下拉框显示为空
-        if !current_font.is_empty()
-            && !fonts.iter().any(|f| f.as_ref() == current_font)
-        {
+        if !current_font.is_empty() && !fonts.iter().any(|f| f.as_ref() == current_font) {
             fonts.insert(0, SharedString::from(current_font.clone()));
         }
 
@@ -604,7 +602,6 @@ impl SettingsPanel {
     /// 渲染头部
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-        let muted_bg = cx.theme().muted;
         let fg = cx.theme().foreground;
 
         h_flex()
@@ -615,8 +612,7 @@ impl SettingsPanel {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(border)
-            .bg(muted_bg)
+            .border_color(border.opacity(0.35))
             .child(
                 h_flex()
                     .gap_2()
@@ -697,8 +693,8 @@ impl SettingsPanel {
         let is_current = current_theme_name == theme.name;
         let theme_for_click = theme.clone();
         let accent = cx.theme().accent;
-        let accent_fg = cx.theme().accent_foreground;
-        let muted = cx.theme().muted;
+        let accent_fg = cx.theme().foreground;
+        let muted = cx.theme().foreground.opacity(0.05);
         let border = cx.theme().border;
         let theme_i18n_key = format!("Theme.{}", theme.name);
         let theme_display_name = t!(&theme_i18n_key).to_string();
@@ -713,7 +709,9 @@ impl SettingsPanel {
             .py_2()
             .rounded_md()
             .cursor_pointer()
-            .when(is_current, |style| style.bg(accent).text_color(accent_fg))
+            .when(is_current, |style| {
+                style.bg(accent.opacity(0.10)).text_color(accent_fg)
+            })
             .when(!is_current, |style| style.hover(|s| s.bg(muted)))
             .on_mouse_down(
                 MouseButton::Left,

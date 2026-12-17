@@ -468,14 +468,14 @@ impl MyApp {
         let tab_container = cx.new(|cx| {
             let theme = cx.theme();
             let tab_bar = theme.tab_bar;
-            let tab = theme.tab;
-            let tab_active = theme.tab_active;
+            let tab = gpui::transparent_black();
+            let tab_active = theme.tab_bar;
             let tab_active_foreground = theme.tab_active_foreground;
             let tab_foreground = theme.tab_foreground;
             let mut container = TabContainer::new(window, cx)
                 .with_tab_bar_colors(Some(tab_bar), Some(tab))
                 .with_tab_item_colors(Some(tab_active), Some(tab))
-                .with_inactive_tab_bg_color(Some(tab))
+                .with_inactive_tab_bg_color(Some(gpui::transparent_black()))
                 .with_tab_content_colors(Some(tab_active_foreground), Some(tab_foreground));
 
             #[cfg(target_os = "macos")]

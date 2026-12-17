@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, App, Axis, Div, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    Stateful, Styled, Window, div, prelude::FluentBuilder as _,
+    Stateful, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::{any::TypeId, ops::Deref, rc::Rc};
 
@@ -159,6 +159,16 @@ impl SettingItem {
         div()
             .id(SharedString::from(format!("item-{}", options.item_ix)))
             .w_full()
+            .when(options.quiet, |this| {
+                this.px_2()
+                    .py_2p5()
+                    .rounded(px(8.0))
+                    .hover(|this| this.bg(cx.theme().foreground.opacity(0.025)))
+                    .when(options.item_ix > 0 && !options.is_last, |this| {
+                        this.border_b_1()
+                            .border_color(cx.theme().border.opacity(0.35))
+                    })
+            })
             .child(match self {
                 SettingItem::Item {
                     title,

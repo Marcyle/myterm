@@ -9,7 +9,7 @@ use crate::{
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    Window, div, percentage, prelude::FluentBuilder,
+    Window, div, percentage, prelude::FluentBuilder, px,
 };
 use std::rc::Rc;
 
@@ -18,6 +18,7 @@ use std::rc::Rc;
 pub struct SidebarMenu {
     style: StyleRefinement,
     collapsed: bool,
+    quiet: bool,
     items: Vec<SidebarMenuItem>,
 }
 
@@ -28,7 +29,14 @@ impl SidebarMenu {
             style: StyleRefinement::default(),
             items: Vec::new(),
             collapsed: false,
+            quiet: false,
         }
+    }
+
+    /// Use a quiet accent surface for navigation, retaining the selection.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// Add a [`SidebarMenuItem`] child menu item to the sidebar menu.
@@ -74,7 +82,8 @@ impl SidebarItem for SidebarMenu {
             .refine_style(&self.style)
             .children(self.items.into_iter().enumerate().map(|(ix, item)| {
                 let id = SharedString::from(format!("{}-{}", id, ix));
-                item.collapsed(self.collapsed)
+                item.quiet(self.quiet)
+                    .collapsed(self.collapsed)
                     .render(id, window, cx)
                     .into_any_element()
             }))
@@ -94,6 +103,7 @@ pub struct SidebarMenuItem {
     label: SharedString,
     handler: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
     active: bool,
+    quiet: bool,
     default_open: bool,
     click_to_open: bool,
     collapsed: bool,
@@ -111,6 +121,7 @@ impl SidebarMenuItem {
             label: label.into(),
             handler: Rc::new(|_, _, _| {}),
             active: false,
+            quiet: false,
             collapsed: false,
             default_open: false,
             click_to_open: false,
@@ -130,6 +141,12 @@ impl SidebarMenuItem {
     /// Set the active state of the menu item
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// Select a quiet accent rather than a saturated navigation block.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
         self
     }
 
@@ -244,27 +261,43 @@ impl SidebarItem for SidebarMenuItem {
                     .id("item")
                     .overflow_x_hidden()
                     .flex_shrink_0()
-                    .p_2()
+                    .when(self.quiet, |this| this.px_2p5().py_1p5())
+                    .when(!self.quiet, |this| this.p_2())
                     .gap_x_2()
-                    .rounded(cx.theme().radius)
+                    .rounded(if self.quiet {
+                        px(6.0)
+                    } else {
+                        cx.theme().radius
+                    })
                     .text_sm()
                     .when(is_hoverable, |this| {
                         this.hover(|this| {
-                            this.bg(cx.theme().sidebar_accent.opacity(0.8))
-                                .text_color(cx.theme().sidebar_accent_foreground)
+                            if self.quiet {
+                                this.bg(cx.theme().accent.opacity(0.08))
+                                    .text_color(cx.theme().foreground)
+                            } else {
+                                this.bg(cx.theme().sidebar_accent.opacity(0.8))
+                                    .text_color(cx.theme().sidebar_accent_foreground)
+                            }
                         })
                     })
-                    .when(is_active, |this| {
+                    .when(is_active && self.quiet, |this| {
+                        this.font_medium()
+                            .bg(cx.theme().accent.opacity(0.10))
+                            .text_color(cx.theme().foreground)
+                    })
+                    .when(is_active && !self.quiet, |this| {
                         this.font_medium()
                             .bg(cx.theme().sidebar_accent)
                             .text_color(cx.theme().sidebar_accent_foreground)
                     })
                     .when_some(self.icon.clone(), |this, icon| this.child(icon))
                     .when(is_collapsed, |this| {
-                        this.justify_center().when(is_active, |this| {
-                            this.bg(cx.theme().sidebar_accent)
-                                .text_color(cx.theme().sidebar_accent_foreground)
-                        })
+                        this.justify_center()
+                            .when(is_active && !self.quiet, |this| {
+                                this.bg(cx.theme().sidebar_accent)
+                                    .text_color(cx.theme().sidebar_accent_foreground)
+                            })
                     })
                     .when(!is_collapsed, |this| {
                         this.h_7()
@@ -354,7 +387,9 @@ impl SidebarItem for SidebarMenuItem {
                         .py_0p5()
                         .children(self.children.into_iter().enumerate().map(|(ix, item)| {
                             let id = format!("{}-{}", id, ix);
-                            item.render(id, window, cx).into_any_element()
+                            item.quiet(self.quiet)
+                                .render(id, window, cx)
+                                .into_any_element()
                         })),
                 )
             })

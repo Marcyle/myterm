@@ -1,6 +1,6 @@
 use gpui::{
-    App, IntoElement, ParentElement as _, SharedString, StyleRefinement, Styled, Window,
-    prelude::FluentBuilder as _,
+    App, IntoElement, ParentElement as _, SharedString, StyleRefinement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -81,27 +81,61 @@ impl SettingGroup {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        let last_item = self
+            .items
+            .iter()
+            .rposition(|item| item.is_match(query, cx))
+            .unwrap_or(0);
         GroupBox::new()
             .id(SharedString::from(format!("group-{}", options.group_ix)))
-            .with_variant(options.group_variant)
-            .when_some(self.title.clone(), |this, title| {
-                this.title(v_flex().gap_1().child(title).when_some(
-                    self.description.clone(),
-                    |this, description| {
-                        this.child(
-                            Label::new(description)
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    },
-                ))
+            .when(!options.quiet, |this| {
+                this.with_variant(options.group_variant)
             })
-            .gap_4()
+            .when(options.quiet, |this| {
+                this.border_1()
+                    .border_color(cx.theme().transparent)
+                    .title_style(StyleRefinement::default().pb(px(8.0)))
+            })
+            .when_some(self.title.clone(), |this, title| {
+                this.title(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if options.quiet {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(title),
+                        )
+                        .when_some(self.description.clone(), |this, description| {
+                            this.child(
+                                Label::new(description)
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                )
+            })
+            .content_style(if options.quiet {
+                StyleRefinement::default()
+                    .gap_0()
+                    .bg(cx.theme().secondary.opacity(0.24))
+                    .p_3()
+                    .rounded(px(10.0))
+            } else {
+                StyleRefinement::default().gap_0()
+            })
             .children(self.items.iter().enumerate().filter_map(|(item_ix, item)| {
-                if item.is_match(&query, cx) {
+                if item.is_match(query, cx) {
+                    let item_is_last = item_ix == last_item;
                     Some(item.clone().render_item(
                         &RenderOptions {
                             item_ix,
+                            is_last: item_is_last,
                             ..*options
                         },
                         window,

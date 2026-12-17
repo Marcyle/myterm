@@ -288,7 +288,7 @@ impl QuickCommandPanel {
     ) {
         let view = cx.entity().clone();
 
-        window.open_dialog(cx, move |dialog, _window, _cx| {
+        window.open_dialog(cx, move |dialog, _window, cx| {
             let view_ok = view.clone();
             let preview = if command.chars().count() > 120 {
                 format!("{}...", command.chars().take(120).collect::<String>())
@@ -311,7 +311,7 @@ impl QuickCommandPanel {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(gpui::rgb(0x9ca3af))
+                                .text_color(cx.theme().muted_foreground)
                                 .child(preview),
                         )
                         .into_any_element(),
@@ -334,7 +334,7 @@ impl QuickCommandPanel {
     /// 渲染头部
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-        let muted_bg = cx.theme().muted;
+        let muted_bg = cx.theme().secondary.opacity(0.24);
         let fg = cx.theme().foreground;
 
         h_flex()
@@ -345,7 +345,7 @@ impl QuickCommandPanel {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(border)
+            .border_color(border.opacity(0.35))
             .bg(muted_bg)
             .child(
                 h_flex()
@@ -414,7 +414,7 @@ impl QuickCommandPanel {
             .gap_2()
             .items_center()
             .border_b_1()
-            .border_color(border)
+            .border_color(border.opacity(0.35))
             .child(Icon::new(IconName::Search).xsmall().text_color(muted_fg))
             .child(
                 div().flex_1().child(
@@ -430,7 +430,7 @@ impl QuickCommandPanel {
     fn render_add_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let add_input = self.add_input_state.clone();
         let border = cx.theme().border;
-        let muted_bg = cx.theme().muted;
+        let muted_bg = cx.theme().secondary.opacity(0.24);
 
         h_flex()
             .flex_shrink_0()
@@ -439,7 +439,7 @@ impl QuickCommandPanel {
             .gap_1()
             .items_center()
             .border_b_1()
-            .border_color(border)
+            .border_color(border.opacity(0.35))
             .bg(muted_bg)
             .child(
                 div()
@@ -497,7 +497,7 @@ impl QuickCommandPanel {
         let group_name = SharedString::from(format!("quick-cmd-group-{}", index));
 
         let pin_color = cx.theme().warning;
-        let muted_bg = cx.theme().muted;
+        let hover_bg = cx.theme().foreground.opacity(0.05);
 
         div()
             .id(item_id)
@@ -507,7 +507,7 @@ impl QuickCommandPanel {
             .py_2()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(muted_bg))
+            .hover(|s| s.bg(hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

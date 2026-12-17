@@ -466,6 +466,16 @@ impl Icon {
         Self::default().path(name.path())
     }
 
+    /// Create an icon from an asset-bundle path.
+    pub fn from_path(path: impl Into<SharedString>) -> Self {
+        Self::default().path(path)
+    }
+
+    /// Create an icon from a filesystem path.
+    pub fn from_file(path: impl Into<PathBuf>) -> Self {
+        Self::default().file_path(path)
+    }
+
     /// Set the icon path of the Assets bundle
     ///
     /// For example: `icons/foo.svg`
