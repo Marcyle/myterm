@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const SESSION_HISTORY_LIMIT: usize = 1024;
 pub const PERSISTED_HISTORY_LIMIT: usize = 10_000;
@@ -56,7 +56,11 @@ impl HistoryEntry {
 
 /// 时近度权重（参考 Atuin/Firefox frecency）
 fn recency_weight(timestamp: Instant) -> f64 {
-    let elapsed = timestamp.elapsed();
+    recency_weight_for_age(timestamp.elapsed())
+}
+
+/// 按已流逝时间计算权重，便于稳定测试而不必构造过去的 `Instant`。
+fn recency_weight_for_age(elapsed: Duration) -> f64 {
     if elapsed.as_secs() < 300 {
         // 最近 5 分钟
         100.0
@@ -349,18 +353,7 @@ pub fn collect_history_search_results(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
-
-    /// 创建带时间偏移的 HistoryEntry（用于测试 frecency）
-    fn entry_with_age(command: &str, age_secs: u64, use_count: u32) -> HistoryEntry {
-        HistoryEntry {
-            command: command.to_string(),
-            timestamp: Instant::now() - Duration::from_secs(age_secs),
-            use_count,
-            cwd: None,
-            exit_code: None,
-        }
-    }
+    use std::time::Duration;
 
     fn entry(command: &str) -> HistoryEntry {
         HistoryEntry::new(command.to_string())
@@ -563,10 +556,10 @@ mod tests {
 
     #[test]
     fn frecency_ranks_recent_commands_higher() {
-        let recent = entry_with_age("recent cmd", 60, 1); // 1 分钟前
-        let old = entry_with_age("old cmd", 100_000, 1); // ~28 小时前
+        let recent = recency_weight_for_age(Duration::from_secs(60));
+        let old = recency_weight_for_age(Duration::from_secs(100_000));
 
-        assert!(recent.frecency_score(None) > old.frecency_score(None));
+        assert!(recent > old);
     }
 
     #[test]
