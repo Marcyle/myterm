@@ -639,6 +639,7 @@ impl HomePage {
                     JmsConnectionWindow::new_with_prefill(
                         parent.clone(),
                         Some((None, params)),
+                        None,
                         window,
                         cx,
                     )

@@ -173,6 +173,41 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
 
 // HomePage Entity - 管理 home 页面的所有状态
 
+/// 标签导航按连接去重并保持首次出现的名称与顺序。
+fn connection_tag_counts(connections: &[StoredConnection]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for connection in connections {
+        let mut seen = HashSet::new();
+        for tag in connection.tags_vec() {
+            let tag = tag.trim().trim_start_matches('#').trim();
+            if tag.is_empty() || !seen.insert(tag.to_lowercase()) {
+                continue;
+            }
+            if let Some((_, count)) = counts
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(tag))
+            {
+                *count += 1;
+            } else {
+                counts.push((tag.to_owned(), 1));
+            }
+        }
+    }
+    counts
+}
+
+fn connection_has_tag(connection: &StoredConnection, selected: Option<&str>) -> bool {
+    let Some(selected) = selected else {
+        return true;
+    };
+    connection.tags_vec().iter().any(|tag| {
+        tag.trim()
+            .trim_start_matches('#')
+            .trim()
+            .eq_ignore_ascii_case(selected)
+    })
+}
+
 pub struct HomePage {
     focus_handle: FocusHandle,
     selected_filter: ConnectionType,
@@ -210,6 +245,9 @@ pub struct HomePage {
     pub(crate) selected_default_group: bool,
     /// 顶栏协议筛选：None 为全部，Some 为 SSH/JMS 等
     pub(crate) protocol_filter: Option<ConnectionType>,
+    /// 当前选中的标签，按标签名忽略大小写匹配。
+    pub(crate) selected_tag: Option<String>,
+    tag_palette: one_ui::TagPalette,
     /// 批量选择的连接 ID 集合
     pub(crate) selected_connection_ids: HashSet<i64>,
     /// 顶栏溢出弹层（导入/导出）状态
@@ -285,6 +323,8 @@ impl HomePage {
             selected_group_id: None,
             selected_default_group: false,
             protocol_filter: None,
+            selected_tag: None,
+            tag_palette: one_ui::TagPalette::default(),
             selected_connection_ids: HashSet::new(),
             toolbar_more_open: false,
             toolbar_more_export_mode: false,
@@ -412,6 +452,7 @@ impl HomePage {
         if self.saved_connections_locked() {
             tracing::warn!("主密钥未解锁，暂缓加载本地连接，避免将加密密码解密为空");
             self.connections.clear();
+            self.tag_palette = one_ui::TagPalette::default();
             cx.notify();
             return;
         }
@@ -429,6 +470,11 @@ impl HomePage {
                 Ok(connections) => {
                     _ = this.update(cx, |this, cx| {
                         this.connections = connections;
+                        let tags: Vec<String> = connection_tag_counts(&this.connections)
+                            .into_iter()
+                            .map(|(tag, _)| tag)
+                            .collect();
+                        this.tag_palette = one_ui::TagPalette::new(tags);
                         cx.notify();
                     });
                 }
@@ -673,6 +719,7 @@ impl HomePage {
             }
         };
         let prefill = Some((connection.id, params));
+        let original = Some(connection);
         let parent = cx.entity();
         open_popup_window(
             PopupWindowOptions::new("JMS 连接".to_string()).size(800.0, 600.0),
@@ -681,6 +728,7 @@ impl HomePage {
                     JmsConnectionWindow::new_with_prefill(
                         parent.clone(),
                         prefill.clone(),
+                        original,
                         window,
                         cx,
                     )
@@ -1122,6 +1170,13 @@ impl HomePage {
     }
 
     fn visible_connections(&self, cx: &App) -> Vec<StoredConnection> {
+        self.visible_connections_without_tag(cx)
+            .into_iter()
+            .filter(|connection| connection_has_tag(connection, self.selected_tag.as_deref()))
+            .collect()
+    }
+
+    fn visible_connections_without_tag(&self, cx: &App) -> Vec<StoredConnection> {
         let search_query = self.search_query.read(cx).to_lowercase();
         let mut list: Vec<StoredConnection> = self.connections.clone();
 
@@ -1153,7 +1208,7 @@ impl HomePage {
             list.retain(|c| c.connection_type == proto);
         }
 
-        // 4. 关键词搜索（实时过滤名称、主机、用户、环境、标签、分组）
+        // 5. 关键词搜索（实时过滤名称、主机、用户、环境、标签、分组）
         if !search_query.is_empty() {
             list.retain(|c| self.match_connection(c, &search_query));
         }
@@ -1850,6 +1905,7 @@ impl HomePage {
         self.rail_view = RailView::All;
         self.selected_group_id = None;
         self.selected_default_group = false;
+        self.selected_tag = None;
         self.selected_connection_ids.clear();
         self.clear_workspace_filter(cx);
         self.search_input.update(cx, |input, cx| {
@@ -1864,13 +1920,14 @@ impl HomePage {
 
     fn render_rail_button(
         id: impl Into<SharedString>,
-        icon: Icon,
+        icon: impl IntoElement,
         label: impl Into<SharedString>,
         count: Option<usize>,
         selected: bool,
         cx: &App,
     ) -> Button {
         let label: SharedString = label.into();
+        let icon = icon.into_any_element();
         let fg = if selected {
             cx.theme().foreground
         } else {
@@ -1897,7 +1954,7 @@ impl HomePage {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_shrink_0().child(icon.mono().with_size(px(14.0))))
+                    .child(div().flex_shrink_0().child(icon))
                     .child(
                         div()
                             .flex_1()
@@ -1923,7 +1980,8 @@ impl HomePage {
     fn render_rail(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_all = self.rail_view == RailView::All
             && self.selected_group_id.is_none()
-            && !self.selected_default_group;
+            && !self.selected_default_group
+            && self.selected_tag.is_none();
         let is_fav = self.rail_view == RailView::Favorite;
         let is_recent = self.rail_view == RailView::Recent;
         let total_count = self.connections.len();
@@ -1946,6 +2004,8 @@ impl HomePage {
             .count();
         let is_default_selected = self.selected_default_group && self.rail_view == RailView::All;
         let has_master_key = crypto::has_master_key();
+        let tag_counts = connection_tag_counts(&self.visible_connections_without_tag(cx));
+        let selected_tag = self.selected_tag.clone();
 
         v_flex()
             .w(px(192.0))
@@ -1990,6 +2050,7 @@ impl HomePage {
                     this.rail_view = RailView::All;
                     this.selected_group_id = None;
                     this.selected_default_group = false;
+                    this.selected_tag = None;
                     cx.notify();
                 })),
             )
@@ -2192,6 +2253,64 @@ impl HomePage {
                         )
                     }),
             )
+            .when(!tag_counts.is_empty(), |rail| {
+                rail.child(
+                    div()
+                        .px_2()
+                        .pt_5()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground.opacity(0.7))
+                        .child("标签"),
+                )
+                .child(
+                    v_flex()
+                        .id("rail-tags-scroll")
+                        .flex_shrink_0()
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .gap_0p5()
+                        .children(tag_counts.into_iter().map(|(tag, count)| {
+                            let selected = selected_tag
+                                .as_deref()
+                                .is_some_and(|current| current.eq_ignore_ascii_case(&tag));
+                            let tag_for_click = tag.clone();
+                            Self::render_rail_button(
+                                SharedString::from(format!("rail-tag-{tag}")),
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(self.tag_palette.color(&tag)),
+                                    ),
+                                tag,
+                                Some(count),
+                                selected,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.selected_tag.as_deref().is_some_and(|current| {
+                                        current.eq_ignore_ascii_case(&tag_for_click)
+                                    }) {
+                                        this.selected_tag = None;
+                                    } else {
+                                        this.selected_tag = Some(tag_for_click.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+            })
             // Footer: Master key & Settings (始终吸底)
             .child(
                 v_flex()
@@ -2260,6 +2379,9 @@ impl HomePage {
             }
         } else if self.selected_default_group {
             summary.push_str(" · 默认分组");
+        }
+        if let Some(tag) = &self.selected_tag {
+            summary.push_str(&format!(" · 标签 {}", tag));
         }
         if !search_query.is_empty() {
             summary.push_str(&format!(" · 匹配“{}”", search_query));
@@ -3535,6 +3657,7 @@ impl HomePage {
         .show_checkbox(show_chk)
         .protocol(proto_label)
         .endpoint(endpoint_str)
+        .tag_palette(self.tag_palette.clone())
         .tags(conn.tags_vec())
         .on_click(cx.listener(move |this, _, _, cx| {
             this.selected_connection_id = conn_id;
@@ -3875,6 +3998,64 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64
+    }
+
+    #[test]
+    fn present_tag_colors_are_distinct_but_stable() {
+        let assignments = one_ui::tag_assignments(&["ops", "nginx", "stg"]);
+        let colors: Vec<_> = assignments
+            .iter()
+            .map(|assignment| assignment.color)
+            .collect();
+        let unique: std::collections::HashSet<_> = colors
+            .iter()
+            .map(|color| (color.h.to_bits(), color.s.to_bits(), color.l.to_bits()))
+            .collect();
+        assert_eq!(unique.len(), colors.len());
+        assert_eq!(
+            assignments,
+            one_ui::tag_assignments(&["ops", "nginx", "stg"])
+        );
+    }
+    #[test]
+    fn connection_tag_counts_deduplicate_per_connection() {
+        let tagged = StoredConnection::new_ssh(
+            "a".into(),
+            one_core::storage::SshParams {
+                host: String::new(),
+                port: 22,
+                username: String::new(),
+                auth_method: one_core::storage::SshAuthMethod::Agent,
+                connect_timeout: None,
+                keepalive_interval: None,
+                keepalive_max: None,
+                default_directory: None,
+                init_script: None,
+                disable_shell_integration: None,
+                jump_server: None,
+                proxy: None,
+            },
+            None,
+        );
+        let mut first = tagged.clone();
+        first.tags = Some(vec![
+            "prod".into(),
+            "PROD".into(),
+            "数据库".into(),
+            "".into(),
+        ]);
+        let second = StoredConnection {
+            tags: Some(vec!["Prod".into(), "ops".into()]),
+            ..tagged
+        };
+
+        assert_eq!(
+            connection_tag_counts(&[first.clone(), second.clone()]),
+            vec![("prod".into(), 2), ("数据库".into(), 1), ("ops".into(), 1)]
+        );
+        assert!(connection_has_tag(&first, Some("PrOd")));
+        assert!(!connection_has_tag(&second, Some("missing")));
+        assert!(connection_has_tag(&second, None));
     }
 
     #[test]

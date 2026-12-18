@@ -187,6 +187,14 @@ SSH:
     en: Workspace
     zh-CN: 工作区
     zh-HK: 工作區
+  tags:
+    en: Tags
+    zh-CN: 标签
+    zh-HK: 標籤
+  tags_placeholder:
+    en: prod, database (separate with commas or spaces)
+    zh-CN: 生产, 数据库（用逗号或空格分隔）
+    zh-HK: 生產, 資料庫（用逗號或空格分隔）
   validation_error:
     en: Please fill in all required fields
     zh-CN: 请填写所有必填字段

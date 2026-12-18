@@ -48,6 +48,12 @@ PortForwarding:
   workspace:
     en: Workspace
     zh-CN: 工作区
+  tags:
+    en: Tags
+    zh-CN: 标签
+  tags_placeholder:
+    en: "Optional tags, separated by commas or spaces"
+    zh-CN: "可选标签，用逗号或空格分隔"
   remark:
     en: Remark
     zh-CN: 备注

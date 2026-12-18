@@ -44,6 +44,7 @@ pub struct JmsConnectionWindow {
     state: ConnectionState,
     url_input: Entity<InputState>,
     username_input: Entity<InputState>,
+    tags_input: Entity<InputState>,
     password_input: Entity<InputState>,
     mfa_input: Entity<InputState>,
     captcha_input: Entity<InputState>,
@@ -55,6 +56,7 @@ pub struct JmsConnectionWindow {
     refreshing_captcha: bool,
     use_local_proxy: bool,
     saved_connection_id: Option<i64>,
+    original_connection: Option<one_core::storage::StoredConnection>,
     parent: gpui::Entity<crate::home_tab::HomePage>,
     /// 本弹出窗口自身的 window handle(用于连接成功后关闭自己)
     own_window: gpui::AnyWindowHandle,
@@ -66,13 +68,14 @@ impl JmsConnectionWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_prefill(parent, None, window, cx)
+        Self::new_with_prefill(parent, None, None, window, cx)
     }
 
     /// 带预填充的构造(从已保存的 JMS 连接打开时使用)
     pub fn new_with_prefill(
         parent: gpui::Entity<crate::home_tab::HomePage>,
         prefill: Option<(Option<i64>, one_core::storage::JmsParams)>,
+        original_connection: Option<one_core::storage::StoredConnection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -119,6 +122,16 @@ impl JmsConnectionWindow {
             s
         });
 
+        let tags_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("标签（例如 生产, 数据库，用逗号或空格分隔）")
+                .clean_on_escape();
+            if let Some(original) = &original_connection {
+                state.set_value(original.tags_vec().join(", "), window, cx);
+            }
+            state
+        });
+
         let password_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("密码")
@@ -147,6 +160,7 @@ impl JmsConnectionWindow {
             state: ConnectionState::Input,
             url_input,
             username_input,
+            tags_input,
             password_input,
             mfa_input,
             captcha_input,
@@ -157,6 +171,7 @@ impl JmsConnectionWindow {
             refreshing_captcha: false,
             use_local_proxy: init_proxy,
             saved_connection_id: saved_id,
+            original_connection,
             parent,
             own_window: window.window_handle(),
         }
@@ -188,6 +203,11 @@ impl JmsConnectionWindow {
         };
         let name = format!("JMS - {}", username);
         let mut conn = one_core::storage::StoredConnection::new_jms(name, params, None);
+        conn.tags =
+            one_core::storage::parse_connection_tags(&self.tags_input.read(cx).text().to_string());
+        if let Some(original) = &self.original_connection {
+            conn.preserve_unedited_metadata(original);
+        }
         conn.id = self.saved_connection_id;
 
         let storage = cx
@@ -738,6 +758,18 @@ impl JmsConnectionWindow {
                             .child("密码"),
                     )
                     .child(Input::new(&self.password_input).w_full()),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("标签"),
+                    )
+                    .child(Input::new(&self.tags_input).w_full()),
             )
             .child(
                 // 使用本地代理

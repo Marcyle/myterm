@@ -19,14 +19,14 @@ pub struct PortForwardingFormWindow {
     pub(super) focus_handle: FocusHandle,
     pub(super) title: SharedString,
     pub(super) is_editing: bool,
-    pub(super) editing_id: Option<i64>,
-    pub(super) editing_cloud_id: Option<String>,
+    editing_connection: Option<StoredConnection>,
     pub(super) name_input: Entity<InputState>,
     pub(super) bind_host_input: Entity<InputState>,
     pub(super) bind_port_input: Entity<InputState>,
     pub(super) target_host_input: Entity<InputState>,
     pub(super) target_port_input: Entity<InputState>,
     pub(super) remark_input: Entity<InputState>,
+    pub(super) tags_input: Entity<InputState>,
     pub(super) ssh_select: Entity<SelectState<Vec<SshConnectionSelectItem>>>,
     pub(super) kind_select: Entity<SelectState<Vec<ForwardingKindSelectItem>>>,
     pub(super) workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
@@ -56,6 +56,10 @@ impl PortForwardingFormWindow {
             InputState::new(window, cx)
                 .placeholder(t!("PortForwarding.remark_placeholder"))
                 .auto_grow(3, 10)
+        });
+
+        let tags_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("PortForwarding.tags_placeholder"))
         });
 
         let ssh_items: Vec<_> = config
@@ -89,17 +93,14 @@ impl PortForwardingFormWindow {
             focus_handle: cx.focus_handle(),
             title: title.to_string().into(),
             is_editing,
-            editing_id: config.editing_connection.as_ref().and_then(|c| c.id),
-            editing_cloud_id: config
-                .editing_connection
-                .as_ref()
-                .and_then(|c| c.cloud_id.clone()),
+            editing_connection: config.editing_connection.clone(),
             name_input,
             bind_host_input,
             bind_port_input,
             target_host_input,
             target_port_input,
             remark_input,
+            tags_input,
             ssh_select,
             kind_select,
             workspace_select,
@@ -123,6 +124,9 @@ impl PortForwardingFormWindow {
             self.remark_input
                 .update(cx, |state, cx| state.set_value(remark, window, cx));
         }
+        self.tags_input.update(cx, |state, cx| {
+            state.set_value(connection.tags_vec().join(", "), window, cx)
+        });
         if let Ok(params) = connection.to_port_forwarding_params() {
             self.apply_params(&params, window, cx);
         }
@@ -216,9 +220,9 @@ impl PortForwardingFormWindow {
         let name = self.connection_name(&params, cx);
         let mut conn = StoredConnection::new_port_forwarding(name, params, self.workspace_id(cx));
         conn.remark = non_empty_text(&self.remark_input, cx);
-        if self.is_editing {
-            conn.id = self.editing_id;
-            conn.cloud_id = self.editing_cloud_id.clone();
+        conn.tags = one_core::storage::parse_connection_tags(&trimmed_text(&self.tags_input, cx));
+        if let Some(original) = &self.editing_connection {
+            conn.preserve_unedited_metadata(original);
         }
         save_connection(conn, self.is_editing, cx);
         window.remove_window();

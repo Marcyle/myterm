@@ -14,7 +14,10 @@ use gpui_component::{
 use std::rc::Rc;
 
 mod chrome;
+mod tag_badge;
 use chrome::{protocol_color, protocol_display_name};
+use tag_badge::tag_badge_with_color;
+pub use tag_badge::tag_color;
 
 const CARD_GROUP: &str = "connection-card";
 
@@ -37,6 +40,7 @@ pub struct ConnectionCard {
     endpoint: Option<SharedString>,
     env: Option<SharedString>,
     tags: Vec<SharedString>,
+    tag_colors: crate::TagPalette,
     last_used: Option<SharedString>,
     selected: bool,
     is_favorite: bool,
@@ -77,6 +81,7 @@ impl ConnectionCard {
             endpoint: None,
             env: None,
             tags: Vec::new(),
+            tag_colors: crate::TagPalette::default(),
             last_used: None,
             selected: false,
             is_favorite: false,
@@ -126,6 +131,11 @@ impl ConnectionCard {
 
     pub fn tags(mut self, tags: impl IntoIterator<Item = impl Into<SharedString>>) -> Self {
         self.tags.extend(tags.into_iter().map(|t| t.into()));
+        self
+    }
+
+    pub fn tag_palette(mut self, palette: crate::TagPalette) -> Self {
+        self.tag_colors = palette;
         self
     }
 
@@ -399,14 +409,15 @@ impl ConnectionCard {
         if let Some(env) = self.env {
             meta = meta.child(div().flex_shrink_0().child(env));
         }
-        for tag in self.tags.into_iter().take(2) {
-            meta = meta.child(
-                div()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(format!("#{tag}")),
-            );
+        if !self.tags.is_empty() {
+            meta =
+                meta.child(
+                    h_flex().ml_3().gap_1p5().flex_shrink_0().children(
+                        self.tags.clone().into_iter().take(3).map(|tag| {
+                            tag_badge_with_color(tag.clone(), self.tag_colors.color(&tag))
+                        }),
+                    ),
+                );
         }
         if let Some(last_used) = self.last_used {
             meta = meta.child(
@@ -626,25 +637,33 @@ impl ConnectionCard {
             };
             tail = tail.child(
                 div()
-                    .px_1()
+                    .w(px(48.0))
+                    .flex_shrink_0()
+                    .text_center()
                     .text_color(text_c)
                     .text_xs()
-                    .flex_shrink_0()
                     .child(env_str),
             );
+        } else {
+            tail = tail.child(div().w(px(48.0)).flex_shrink_0());
         }
 
-        for tag in self.tags {
-            tail = tail.child(
+        let mut tag_slots = self.tags.clone();
+        tag_slots.truncate(3);
+        tag_slots.resize_with(3, SharedString::default);
+        tail = tail.child(h_flex().ml_3().gap_1p5().flex_shrink_0().children(
+            tag_slots.into_iter().map(|tag| {
                 div()
-                    .px_1()
-                    .text_color(cx.theme().muted_foreground)
-                    .text_xs()
+                    .w(px(48.0))
                     .flex_shrink_0()
-                    .child(tag),
-            );
-        }
-
+                    .when(!tag.is_empty(), |slot| {
+                        slot.child(tag_badge_with_color(
+                            tag.clone(),
+                            self.tag_colors.color(&tag),
+                        ))
+                    })
+            }),
+        ));
         if let Some(last_used) = self.last_used {
             tail = tail.child(
                 div()

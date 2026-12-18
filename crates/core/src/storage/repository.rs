@@ -504,6 +504,22 @@ mod tests {
     }
 
     #[test]
+    fn updating_connection_preserves_edited_tags() {
+        let (_conn, repo) = test_repository();
+        let mut connection = ssh_connection("tagged");
+        let id = repo.insert(&mut connection).unwrap();
+        let mut edited = repo.get(id).unwrap().unwrap();
+
+        edited.tags = Some(vec!["prod".into(), "ops".into()]);
+        repo.update(&edited).unwrap();
+
+        assert_eq!(
+            Some(vec!["prod".into(), "ops".into()]),
+            repo.get(id).unwrap().unwrap().tags
+        );
+    }
+
+    #[test]
     fn list_orders_by_recent_use_without_touching_updated_at() {
         let (conn, repo) = test_repository();
         let mut old_connection = ssh_connection("old");

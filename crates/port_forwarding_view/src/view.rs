@@ -137,6 +137,11 @@ impl PortForwardingFormWindow {
                                 label_color,
                             ))
                             .child(self.render_row(
+                                t!("PortForwarding.tags").to_string(),
+                                Input::new(&self.tags_input),
+                                label_color,
+                            ))
+                            .child(self.render_row(
                                 t!("PortForwarding.remark").to_string(),
                                 Input::new(&self.remark_input),
                                 label_color,

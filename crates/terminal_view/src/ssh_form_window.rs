@@ -78,8 +78,7 @@ pub struct SshFormWindow {
     focus_handle: FocusHandle,
     title: SharedString,
     is_editing: bool,
-    editing_id: Option<i64>,
-    editing_cloud_id: Option<String>,
+    editing_connection: Option<StoredConnection>,
 
     // 当前活动标签页索引
     active_tab: usize,
@@ -95,6 +94,7 @@ pub struct SshFormWindow {
 
     auth_method: AuthMethodSelection,
     workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
+    tags_input: Entity<InputState>,
 
     // 跳板机设置
     enable_jump_server: bool,
@@ -157,6 +157,13 @@ fn build_connection_test_signature(params: &SshParams) -> String {
     format!("{:?}", params)
 }
 
+use one_core::storage::parse_connection_tags;
+
+fn edited_connection(original: &StoredConnection, mut conn: StoredConnection) -> StoredConnection {
+    conn.preserve_unedited_metadata(original);
+    conn
+}
+
 fn validate_save_state(is_testing: bool) -> Result<(), &'static str> {
     if is_testing { Err("testing") } else { Ok(()) }
 }
@@ -191,12 +198,8 @@ pub enum ProxyTypeSelection {
 
 impl SshFormWindow {
     pub fn new(config: SshFormWindowConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editing_connection = config.editing_connection.clone();
         let is_editing = config.editing_connection.is_some();
-        let editing_id = config.editing_connection.as_ref().and_then(|c| c.id);
-        let editing_cloud_id = config
-            .editing_connection
-            .as_ref()
-            .and_then(|c| c.cloud_id.clone());
 
         let title: SharedString = if is_editing {
             t!("SSH.edit").to_string()
@@ -229,7 +232,10 @@ impl SshFormWindow {
                 .placeholder(t!("SSH.passphrase_placeholder"))
                 .masked(true)
         });
+        let tags_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("SSH.tags_placeholder")));
 
+        // 跳转
         // 跳板机设置
         let jump_host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("SSH.host_placeholder")));
@@ -430,6 +436,10 @@ impl SshFormWindow {
             }
             workspace_id = conn.workspace_id;
 
+            tags_input.update(cx, |s, cx| {
+                s.set_value(&conn.tags_vec().join(", "), window, cx)
+            });
+
             // 加载备注
             if let Some(ref remark) = conn.remark {
                 remark_input.update(cx, |s, cx| s.set_value(remark, window, cx));
@@ -446,8 +456,7 @@ impl SshFormWindow {
             focus_handle: cx.focus_handle(),
             title,
             is_editing,
-            editing_id,
-            editing_cloud_id,
+            editing_connection,
             active_tab: 0,
             name_input,
             host_input,
@@ -458,6 +467,7 @@ impl SshFormWindow {
             passphrase_input,
             auth_method,
             workspace_select,
+            tags_input,
             enable_jump_server,
             jump_auth_method,
             jump_host_input,
@@ -870,11 +880,18 @@ impl SshFormWindow {
         };
 
         let workspace_id = self.get_workspace_id(cx);
+        let tags = parse_connection_tags(&self.tags_input.read(cx).text().to_string());
         let mut conn = StoredConnection::new_ssh(name, params, workspace_id);
         if self.is_editing {
-            conn.id = self.editing_id;
-            conn.cloud_id = self.editing_cloud_id.clone();
+            let Some(original) = self.editing_connection.as_ref() else {
+                let error = "正在编辑的连接已不存在";
+                self.test_result = Some(Err(t!("SSH.save_failed", error = error).to_string()));
+                cx.notify();
+                return;
+            };
+            conn = edited_connection(original, conn);
         }
+        conn.tags = tags;
 
         // 保存备注
         let remark = self.remark_input.read(cx).text().to_string();
@@ -1039,6 +1056,7 @@ impl SshFormWindow {
                 Select::new(&self.workspace_select).w_full(),
                 cx,
             ))
+            .child(self.render_form_row(&t!("SSH.tags"), Input::new(&self.tags_input), cx))
     }
 
     /// 渲染初始化标签页
@@ -1487,9 +1505,55 @@ impl Render for SshFormWindow {
 mod tests {
     use super::{
         AuthMethodSelection, build_connection_test_signature, build_jump_auth_method,
-        validate_save_state,
+        edited_connection, parse_connection_tags as connection_tags, validate_save_state,
     };
-    use one_core::storage::{SshAuthMethod, SshParams};
+    use one_core::storage::{SshAuthMethod, SshParams, StoredConnection};
+
+    #[test]
+    fn connection_form_preserves_unedited_metadata_when_saving() {
+        let mut original = StoredConnection::new_ssh("prod".into(), sample_params(), None);
+        original.selected_databases = Some("[]".into());
+        original.last_used_at = Some(1234);
+        original.created_at = Some(1000);
+        original.updated_at = Some(1100);
+        original.team_id = Some("team".into());
+        original.owner_id = Some("owner".into());
+        original.env = Some("production".into());
+        original.tags = Some(vec!["old".into()]);
+        original.is_favorite = true;
+
+        let mut edited = original.clone();
+        edited.tags = Some(vec!["prod".into(), "测试".into()]);
+        edited.remark = Some("changed".into());
+        let edited = edited_connection(&original, edited);
+
+        assert_eq!(original.id, edited.id);
+        assert_eq!(original.cloud_id, edited.cloud_id);
+        assert_eq!(original.selected_databases, edited.selected_databases);
+        assert_eq!(original.last_used_at, edited.last_used_at);
+        assert_eq!(original.created_at, edited.created_at);
+        assert_eq!(original.updated_at, edited.updated_at);
+        assert_eq!(original.team_id, edited.team_id);
+        assert_eq!(original.owner_id, edited.owner_id);
+        assert_eq!(original.env, edited.env);
+        assert_eq!(original.is_favorite, edited.is_favorite);
+        assert_eq!(Some(vec!["prod".into(), "测试".into()]), edited.tags);
+        assert_eq!(Some("changed".into()), edited.remark);
+    }
+
+    #[test]
+    fn connection_tags_splits_by_comma_or_whitespace_and_deduplicates() {
+        assert_eq!(
+            Some(vec!["prod".into(), "测试".into(), "ops".into()]),
+            connection_tags("#prod, 测试 prod #PROD，ops  #  ,")
+        );
+    }
+
+    #[test]
+    fn connection_tags_ignores_empty_input_and_empty_tags() {
+        assert_eq!(None, connection_tags(""));
+        assert_eq!(None, connection_tags(" # ,， "));
+    }
 
     fn sample_params() -> SshParams {
         SshParams {

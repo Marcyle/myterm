@@ -437,6 +437,20 @@ impl StoredConnection {
         cloned
     }
 
+    /// 保留编辑表单未展示的字段；调用方负责设置表单允许修改的字段。
+    pub fn preserve_unedited_metadata(&mut self, original: &Self) {
+        self.id = original.id;
+        self.cloud_id = original.cloud_id.clone();
+        self.selected_databases = original.selected_databases.clone();
+        self.last_used_at = original.last_used_at;
+        self.created_at = original.created_at;
+        self.updated_at = original.updated_at;
+        self.team_id = original.team_id.clone();
+        self.owner_id = original.owner_id.clone();
+        self.env = original.env.clone();
+        self.is_favorite = original.is_favorite;
+    }
+
     /// 标签列表
     pub fn tags_vec(&self) -> Vec<String> {
         self.tags.clone().unwrap_or_default()
