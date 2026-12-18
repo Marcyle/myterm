@@ -19,13 +19,13 @@ use async_trait::async_trait;
 use ssh::SshConnectConfig;
 use tokio::io::AsyncWriteExt;
 
-use jms::{JmsError, KokoConnectParams, WebSftpChannel};
+use jms::{JmsError, JmsSftpChannel, KokoConnectParams};
 
 use crate::{FileEntry, ProgressCallback, SftpClient, TransferCancelled, TransferProgress};
 
 /// JMS/Koko 的 SFTP 客户端
 pub struct JmsSftpClient {
-    channel: WebSftpChannel,
+    channel: JmsSftpChannel,
 }
 
 /// 把远端时间戳归一化为「秒」。
@@ -108,9 +108,11 @@ fn base_name(path: &str) -> &str {
 }
 
 impl JmsSftpClient {
-    /// 用已有的 Koko 连接参数建立 Web SFTP 会话。
+    /// 用已有的 Koko 连接参数建立 SFTP 会话。
+    ///
+    /// v4/v5 使用 Koko 的 `/koko/ws/sftp/`；v3 会自动回退到 elfinder。
     pub async fn connect_jms(params: KokoConnectParams) -> Result<Self> {
-        let channel = WebSftpChannel::connect(&params)
+        let channel = JmsSftpChannel::connect(&params)
             .await
             .map_err(|err| anyhow!("建立 JMS SFTP 通道失败: {err}"))?;
         Ok(Self { channel })

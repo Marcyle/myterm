@@ -6,12 +6,15 @@
 //! - 会话管理
 
 mod client;
+mod elfinder;
 mod koko;
 mod models;
+mod sftp_channel;
 mod websftp;
 mod wsconn;
 
 pub use client::{JmsClient, JmsError, WebLoginResult};
 pub use koko::{KokoChannel, KokoConnectParams, KokoEvent, KokoProxy};
-pub use websftp::{SftpFileEntry, WebSftpChannel};
 pub use models::*;
+pub use sftp_channel::JmsSftpChannel;
+pub use websftp::{SftpFileEntry, WebSftpChannel};

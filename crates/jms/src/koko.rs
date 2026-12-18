@@ -5,8 +5,13 @@
 //! - 子协议:`JMS-KOKO`
 //! - 认证:Cookie(`jms_sessionid` + `X-JMS-ORG`)
 //!
-//! 消息信封为 JSON `{"id","type","data"}`,终端字节流(TERMINAL_DATA)的 data 字段为 base64。
+//! 消息信封为 JSON `{"id","type","data"}`:
+//! - JumpServer v3/v4 的 Koko 使用 JSON 文本帧，`TERMINAL_DATA.data` 是原始字节（UTF-8 文本）；
+//!   终端输出走 WebSocket 二进制帧（`TERMINAL_BINARY`）。
+//! - JumpServer v5 的终端固定使用二进制信封协议
+//!   `[0x01][type][u32 BE len][payload]`，连接后服务端以 `CONNECT` 命令信封开头。
 
+#[cfg(test)]
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -14,6 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::JmsError;
 
+#[cfg(test)]
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
 
@@ -107,13 +113,26 @@ fn parse_envelope(data: &[u8]) -> Option<ParsedEnvelope<'_>> {
         return None;
     }
     let msg_type = data[1];
+    if !matches!(
+        msg_type,
+        ENVELOPE_TERMINAL_INPUT
+            | ENVELOPE_TERMINAL_OUTPUT
+            | ENVELOPE_TERMINAL_COMMAND
+            | ENVELOPE_ERROR
+            | ENVELOPE_TERMINAL_CREATE
+            | ENVELOPE_TERMINAL_CLOSE
+    ) {
+        return None;
+    }
     let payload_len = u32::from_be_bytes([data[2], data[3], data[4], data[5]]) as usize;
-    if data.len() < ENVELOPE_HEADER_SIZE + payload_len {
+    // 服务端要求长度与剩余字节完全一致。宽松匹配会把 v3/v4 的原始终端输出
+    // （首字节恰好为 0x01）错误地当作信封而丢数据。
+    if data.len() != ENVELOPE_HEADER_SIZE + payload_len {
         return None;
     }
     Some(ParsedEnvelope {
         msg_type,
-        payload: &data[ENVELOPE_HEADER_SIZE..ENVELOPE_HEADER_SIZE + payload_len],
+        payload: &data[ENVELOPE_HEADER_SIZE..],
     })
 }
 
@@ -134,6 +153,8 @@ pub struct KokoMessage {
     pub msg_type: String,
     #[serde(default)]
     pub data: String,
+    #[serde(default)]
+    pub err: String,
 }
 
 /// 终端尺寸负载(TERMINAL_INIT / TERMINAL_RESIZE 的 data 字段)
@@ -208,10 +229,12 @@ pub struct KokoChannel {
     stream: WsStream,
     /// 服务端 CONNECT 消息中分配的终端 id,后续上行消息必须复用该 id
     term_id: String,
-    /// Koko 终端 ID（v5 为 u32，默认分配为 1）
+    /// Koko v5 终端 ID（由服务端 `created` 命令分配；0 表示尚未分配）
     terminal_id: u32,
     /// 是否使用 v5 二进制信封协议
     is_envelope: bool,
+    /// v5 终端 id 分配前的用户输入（避免输入被服务端静默丢弃）
+    pending_input: Vec<u8>,
 }
 
 impl KokoChannel {
@@ -228,40 +251,24 @@ impl KokoChannel {
         Ok(Self {
             stream,
             term_id: String::new(),
-            terminal_id: 1,
+            terminal_id: 0,
             is_envelope: false,
+            pending_input: Vec::new(),
         })
     }
 
     /// 发送 TERMINAL_INIT,告知初始终端尺寸
     pub async fn send_init(&mut self, cols: u16, rows: u16) -> Result<(), JmsError> {
         if self.is_envelope {
+            // v5 通过 TERMINAL_CREATE 分配 terminalId 并启动代理，随后服务端
+            // 以 `created` 命令回传 terminalId。再发 JSON 风格的 TERMINAL_INIT
+            // 会被服务端当作重复初始化而忽略。
             let req_id = format!("init-{}", self.term_id);
-            // 1. 发送 TERMINAL_CREATE 信封 (0x06)，告知终端行列尺寸以分配 terminalId
-            let create_frame = build_terminal_create_envelope(&req_id, cols, rows);
+            let create_frame = build_terminal_create_envelope(&req_id, cols.max(1), rows.max(1));
             self.stream
                 .send(Message::Binary(create_frame.into()))
                 .await
                 .map_err(|e| JmsError::NetworkError(format!("发送 TERMINAL_CREATE 失败: {e}")))?;
-
-            // 2. 同时发送 TERMINAL_INIT 命令信封 (0x03)，以防服务端等待该指令
-            let data_str = serde_json::to_string(&TerminalSizePayload {
-                cols,
-                rows,
-                code: String::new(),
-            })
-            .unwrap_or_default();
-            let init_frame = build_terminal_command_envelope(
-                0,
-                MSG_TERMINAL_INIT,
-                serde_json::json!({
-                    "id": self.term_id,
-                    "type": MSG_TERMINAL_INIT,
-                    "data": data_str,
-                }),
-                &req_id,
-            );
-            let _ = self.stream.send(Message::Binary(init_frame.into())).await;
             Ok(())
         } else {
             if self.term_id.is_empty() {
@@ -281,16 +288,15 @@ impl KokoChannel {
 
     /// 发送用户输入
     ///
-    /// Koko v5 二进制信封模式使用 0x01 (envelopeTerminalInput)，携带 4 字节 terminalId + 原始输入。
-    /// 旧版模式则发送 TERMINAL_DATA 文本消息。
+    /// Koko v5 二进制信封模式使用 0x01 (envelopeTerminalInput)，携带 4 字节 terminalId + 原始输入；
+    /// v3/v4 模式发送 TERMINAL_DATA 文本消息（`data` 为原始文本）。
     pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), JmsError> {
         if self.is_envelope {
-            let frame = build_terminal_input_envelope(self.terminal_id, bytes);
-            self.stream
-                .send(Message::Binary(frame.into()))
-                .await
-                .map_err(|e| JmsError::NetworkError(format!("WS 发送二进制输入失败: {e}")))?;
-            Ok(())
+            if self.terminal_id == 0 {
+                self.buffer_pending_input(bytes);
+                return Ok(());
+            }
+            return self.send_envelope_input(bytes).await;
         } else {
             let data = String::from_utf8_lossy(bytes).to_string();
             self.send_message(MSG_TERMINAL_DATA, data).await
@@ -299,26 +305,50 @@ impl KokoChannel {
 
     /// 发送非文本（二进制）输入，用于 ZMODEM 等协议流。
     ///
-    /// 信封模式下与 [`Self::send_input`] 一致；旧版 JSON 模式的 `data` 字段本身是
-    /// base64（见模块文档），因此这里按 base64 编码，避免 `from_utf8_lossy` 把二进制
-    /// 字节替换成 U+FFFD。
+    /// v5 与 [`Self::send_input`] 一致；v3/v4 直接发送 WebSocket 二进制帧，
+    /// 服务端会把它当作 `TERMINAL_BINARY` 原样写入终端。
     pub async fn send_input_binary(&mut self, bytes: &[u8]) -> Result<(), JmsError> {
         if self.is_envelope {
-            let frame = build_terminal_input_envelope(self.terminal_id, bytes);
-            self.stream
-                .send(Message::Binary(frame.into()))
-                .await
-                .map_err(|e| JmsError::NetworkError(format!("WS 发送二进制输入失败: {e}")))?;
-            return Ok(());
+            if self.terminal_id == 0 {
+                self.buffer_pending_input(bytes);
+                return Ok(());
+            }
+            return self.send_envelope_input(bytes).await;
         }
 
-        self.send_message(MSG_TERMINAL_DATA, B64.encode(bytes))
+        self.stream
+            .send(Message::Binary(bytes.to_vec().into()))
             .await
+            .map_err(|e| JmsError::NetworkError(format!("WS 发送二进制输入失败: {e}")))
+    }
+
+    /// 缓存 v5 terminalId 分配前的输入
+    fn buffer_pending_input(&mut self, bytes: &[u8]) {
+        const MAX_PENDING_INPUT: usize = 1024 * 1024;
+        if self.pending_input.len() + bytes.len() > MAX_PENDING_INPUT {
+            tracing::warn!("Koko v5 尚未分配终端 id，待发送输入超过上限，丢弃最旧数据");
+            let overflow = self.pending_input.len() + bytes.len() - MAX_PENDING_INPUT;
+            let drain = overflow.min(self.pending_input.len());
+            self.pending_input.drain(..drain);
+        }
+        self.pending_input.extend_from_slice(bytes);
+    }
+
+    async fn send_envelope_input(&mut self, bytes: &[u8]) -> Result<(), JmsError> {
+        let frame = build_terminal_input_envelope(self.terminal_id, bytes);
+        self.stream
+            .send(Message::Binary(frame.into()))
+            .await
+            .map_err(|e| JmsError::NetworkError(format!("WS 发送二进制输入失败: {e}")))
     }
 
     /// 发送 resize
     pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), JmsError> {
         if self.is_envelope {
+            if self.terminal_id == 0 {
+                // 初始尺寸已随 TERMINAL_CREATE 提交，分配 id 前的 resize 无意义
+                return Ok(());
+            }
             let data_str = serde_json::to_string(&TerminalSizePayload {
                 cols,
                 rows,
@@ -375,7 +405,7 @@ impl KokoChannel {
 
     /// 关闭连接
     pub async fn close(&mut self) -> Result<(), JmsError> {
-        if self.is_envelope {
+        if self.is_envelope && self.terminal_id != 0 {
             let json_val = serde_json::json!({
                 "terminalId": self.terminal_id,
                 "requestId": "close",
@@ -394,6 +424,7 @@ impl KokoChannel {
             id: self.term_id.clone(),
             msg_type: msg_type.to_string(),
             data,
+            err: String::new(),
         };
         let txt = serde_json::to_string(&msg).map_err(|e| JmsError::ParseError(e.to_string()))?;
         self.stream
@@ -417,7 +448,28 @@ impl KokoChannel {
 
             match msg {
                 Message::Binary(bytes) => {
-                    if let Some(env) = parse_envelope(&bytes) {
+                    // v5 的 CONNECT 以命令信封下发；仅确认该帧后才切到信封模式，
+                    // 避免把 v3/v4 的原始终端输出误判为信封。
+                    let envelope = parse_envelope(&bytes);
+                    let is_envelope_start = envelope.as_ref().is_some_and(|env| {
+                        match env.msg_type {
+                            // v5 的 CONNECT 以命令信封下发
+                            ENVELOPE_TERMINAL_COMMAND => {
+                                serde_json::from_slice::<serde_json::Value>(env.payload)
+                                    .ok()
+                                    .and_then(|val| {
+                                        val.get("command")
+                                            .and_then(|v| v.as_str())
+                                            .map(|cmd| cmd == MSG_CONNECT)
+                                    })
+                                    .unwrap_or(false)
+                            }
+                            // 鉴权失败/终端拒绝时，v5 会先发错误或关闭信封
+                            ENVELOPE_ERROR | ENVELOPE_TERMINAL_CLOSE => true,
+                            _ => false,
+                        }
+                    });
+                    if let Some(env) = envelope.filter(|_| self.is_envelope || is_envelope_start) {
                         self.is_envelope = true;
                         match env.msg_type {
                             ENVELOPE_TERMINAL_OUTPUT => {
@@ -461,6 +513,18 @@ impl KokoChannel {
                                                 "Koko v5 终端分配成功: terminal_id={}",
                                                 self.terminal_id
                                             );
+                                            if !self.pending_input.is_empty() {
+                                                let pending =
+                                                    std::mem::take(&mut self.pending_input);
+                                                if let Err(err) =
+                                                    self.send_envelope_input(&pending).await
+                                                {
+                                                    tracing::warn!(
+                                                        "发送缓存的终端输入失败: {}",
+                                                        err
+                                                    );
+                                                }
+                                            }
                                         }
                                         MSG_CLOSE => {
                                             return Some(KokoEvent::Closed);
@@ -512,18 +576,18 @@ impl KokoChannel {
                             }
                             return Some(KokoEvent::Connect(self.term_id.clone()));
                         }
-                        MSG_TERMINAL_DATA => match B64.decode(km.data.as_bytes()) {
-                            Ok(bytes) => return Some(KokoEvent::Output(bytes)),
-                            Err(_) => {
-                                // base64 解码失败 → 也许是裸文本,直接当字节返回(便于协议校正)
-                                return Some(KokoEvent::Output(km.data.into_bytes()));
-                            }
-                        },
+                        MSG_TERMINAL_DATA => {
+                            // v3/v4 的 `data` 是原始文本（服务端直接 WriteData），不是 base64
+                            return Some(KokoEvent::Output(km.data.into_bytes()));
+                        }
                         MSG_PING => {
                             continue;
                         }
                         MSG_PONG => continue,
                         MSG_CLOSE | MSG_TERMINAL_ERROR => {
+                            if !km.err.is_empty() {
+                                tracing::warn!("Koko 终端错误: {}", km.err);
+                            }
                             return Some(KokoEvent::Closed);
                         }
                         MSG_TERMINAL_SESSION | MSG_MESSAGE_NOTIFY => {
@@ -554,6 +618,7 @@ mod tests {
             id: "abc".to_string(),
             msg_type: MSG_TERMINAL_DATA.to_string(),
             data: "ZWNobyBoaQ==".to_string(),
+            err: String::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         // type 字段必须序列化为 "type"

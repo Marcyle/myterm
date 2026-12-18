@@ -84,6 +84,8 @@ pub struct JmsClient {
     on_expired: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 登录页 RSA 公钥(base64 PEM),用于加密密码（仅登录流程使用，不随会话共享）
     public_key: Option<String>,
+    /// 服务端主版本号（由登录页特征推断：3 = 旧版，4/5 = 新版；未知为 `None`）
+    server_major: Option<u32>,
     /// 最近一次验证码的 key(captcha_0),提交时回填
     last_captcha_key: Option<String>,
 }
@@ -101,6 +103,7 @@ impl JmsClient {
             expired: Arc::new(AtomicBool::new(false)),
             on_expired: None,
             public_key: None,
+            server_major: None,
             last_captcha_key: None,
         }
     }
@@ -644,6 +647,11 @@ impl JmsClient {
                 self.public_key = Some(pk.clone());
             }
 
+            // JumpServer v4/v5 的登录页引用 session-encrypt.js，密码密文使用
+            // `key::encrypted::password` 分隔符；v3 的 encryptPassword 使用单个 `:`。
+            // 以登录页特征判断，避免用错误格式提交导致凭据校验失败。
+            self.server_major = Some(Self::detect_server_major(&text));
+
             // 检查首次加载登录页时是否就已经需要验证码（例如服务端配置了强制验证码或存在失败尝试）
             if captcha_value.is_none() {
                 let needs_captcha = text.contains("captcha_0")
@@ -670,10 +678,16 @@ impl JmsClient {
         // 浏览器只有在没有公钥时才回退明文。公钥存在但解析失败时继续提交明文，
         // 会让密码校验失败；如果此时启用了验证码，服务端会重新返回验证码页，
         // 表面上就变成了“验证码一直不对”。
+        // v3: `key:password`；v4/v5: `key::encrypted::password`
+        let separator = if self.server_major == Some(3) {
+            ":"
+        } else {
+            "::encrypted::"
+        };
         let encrypted_password = if public_key.trim().is_empty() {
             password.to_string()
         } else {
-            Self::encrypt_password_with_public_key(password, &public_key)
+            Self::encrypt_password_with_public_key(password, &public_key, separator)
                 .map_err(|e| JmsError::AuthError(format!("解析 JMS 公钥并加密密码失败: {e}")))?
         };
 
@@ -685,7 +699,13 @@ impl JmsClient {
             "csrfmiddlewaretoken".to_string(),
             Value::String(csrf_token.clone()),
         );
-        form_map.insert("next".to_string(), Value::String("/luna/".to_string()));
+        // v3 的前端入口是 `/ui/`；`/luna/` 只在 v4/v5 及开发环境存在
+        let next_path = if self.server_major == Some(3) {
+            "/ui/"
+        } else {
+            "/luna/"
+        };
+        form_map.insert("next".to_string(), Value::String(next_path.to_string()));
         if let Some(value) = captcha_value.filter(|s| !s.is_empty()) {
             // 验证码 key 从最近一次解析的 captcha_info 获取
             if let Some(ref info) = self.last_captcha_key {
@@ -1330,16 +1350,35 @@ impl JmsClient {
         None
     }
 
+    /// 从登录页特征推断服务端主版本号。
+    ///
+    /// - v4/v5 的登录页引用 `session-encrypt.js`（新密码密文格式）；
+    /// - v3 的登录页引用 `jsencrypt.3.3.2.min.js`（旧格式，单个 `:` 分隔符）。
+    ///
+    /// 无法识别时按 v4/v5 处理，避免对原本可用的新版本产生回归。
+    fn detect_server_major(html: &str) -> u32 {
+        if html.contains("session-encrypt") {
+            4
+        } else if html.contains("jsencrypt") {
+            3
+        } else {
+            4
+        }
+    }
+
     /// 使用 jms_public_key（PEM RSA 公钥）加密密码
     ///
-    /// JumpServer v4 前端采用 RSA+AES 混合加密:
-    /// 1. 生成随机 AES key
+    /// JumpServer v3/v4/v5 前端均采用 RSA+AES 混合加密:
+    /// 1. 生成随机 AES key（不足 16 字节用 0 填充）
     /// 2. 用 RSA 公钥加密 AES key
     /// 3. 用 AES-128-ECB/ZeroPadding 加密密码
-    /// 4. 返回 `base64(rsa_encrypted_key):base64(aes_encrypted_password)`
+    /// 4. 返回 `base64(rsa_encrypted_key)<separator>base64(aes_encrypted_password)`
+    ///
+    /// 版本差异仅在分隔符：v3 使用单个 `:`，v4/v5 使用 `::encrypted::`。
     fn encrypt_password_with_public_key(
         password: &str,
         public_key_cookie_value: &str,
+        separator: &str,
     ) -> anyhow::Result<String> {
         use base64::Engine as _;
         use rsa::pkcs8::DecodePublicKey;
@@ -1381,8 +1420,9 @@ impl JmsClient {
             .map_err(|e| anyhow::anyhow!("AES 加密密码失败: {e}"))?;
 
         Ok(format!(
-            "{}::encrypted::{}",
+            "{}{}{}",
             base64::engine::general_purpose::STANDARD.encode(encrypted_key),
+            separator,
             base64::engine::general_purpose::STANDARD.encode(encrypted_password)
         ))
     }
@@ -1436,6 +1476,14 @@ impl JmsClient {
         &self.base_url
     }
 
+    /// 推断出的服务端主版本号（3 / 4+，登录前为 `None`）。
+    ///
+    /// JumpServer v3 与 v4/v5 在 Koko 文件通道上差异较大：v3 只有 elfinder，
+    /// 没有 `/koko/ws/sftp/`。SFTP 连接可据此选择通道。
+    pub fn server_major(&self) -> Option<u32> {
+        self.server_major
+    }
+
     /// 获取组织 ID
     pub fn org_id(&self) -> String {
         self.lock_session().org_id.clone()
@@ -1483,6 +1531,18 @@ pub enum JmsError {
 mod tests {
     use super::JmsClient;
     use gpui::http_client::http;
+
+    #[test]
+    fn test_detect_server_major() {
+        let v5 = r#"<script src="/static/js/session-encrypt.js?v=2"></script>"#;
+        assert_eq!(JmsClient::detect_server_major(v5), 4);
+
+        let v3 = r#"<script src="/static/js/plugins/jsencrypt/jsencrypt.3.3.2.min.js"></script>"#;
+        assert_eq!(JmsClient::detect_server_major(v3), 3);
+
+        // 无法识别时保持 v4/v5 行为
+        assert_eq!(JmsClient::detect_server_major("<html></html>"), 4);
+    }
 
     #[test]
     fn parse_node_list_accepts_wrapped_and_empty_payloads() {

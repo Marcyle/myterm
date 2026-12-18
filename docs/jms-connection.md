@@ -5,9 +5,26 @@
 
 ---
 
+## 0. 版本兼容性（v3 / v4 / v5）
+
+| 环节 | JumpServer v3 | JumpServer v4 / v5 |
+|------|---------------|--------------------|
+| 登录接口 | `/core/auth/login/`（相同） | `/core/auth/login/`（相同） |
+| 密码密文格式 | `key:password`（单个 `:`） | `key::encrypted::password` |
+| 登录后入口 | `/ui/` | `/luna/` |
+| 资产树 / 账号 / connect-token | 相同 | 相同 |
+| Koko 终端 | JSON 文本帧 | v4 JSON 文本帧；v5 二进制信封 |
+| 文件传输 | elfinder（`/koko/elfinder/` + HTTP 连接器） | `/koko/ws/sftp/` |
+| Koko connect-ticket | 不存在（自动跳过） | v5 可选；v4 404 时自动跳过 |
+
+版本判断：登录页引用 `session-encrypt.js` 视为 v4/v5，引用 `jsencrypt` 视为 v3。
+文件通道优先尝试 `/koko/ws/sftp/`，握手失败（v3 上路由不存在）时自动回退 elfinder。
+
+---
+
 ## 1. 认证流程（Web 登录）
 
-JumpServer v4 采用 Django 表单认证，**必须**先获取 Web session cookie，后续 REST API、
+JumpServer v3/v4/v5 均采用 Django 表单认证，**必须**先获取 Web session cookie，后续 REST API、
 connect-token 创建、Koko WebSocket 握手都依赖该 session。
 
 ### 1.1 获取登录页
@@ -48,10 +65,15 @@ csrfmiddlewaretoken=...
 
 密码加密算法（与前端 `encryptPassword` 一致）：
 
-1. 生成随机 AES Key（类似 `(Math.random() + 1).toString(36).substring(2)`）
+1. 生成随机 AES Key（16 字符，不足补 `\0` 到 16 字节）
 2. 用 RSA 公钥加密 AES Key
 3. 用 AES-128-ECB + ZeroPadding 加密密码明文
-4. 结果格式：`base64(rsa_key_cipher):base64(aes_password_cipher)`
+4. 结果格式（分隔符随版本不同）：
+   - JumpServer v3：`base64(rsa_key_cipher):base64(aes_password_cipher)`
+   - JumpServer v4/v5：`base64(rsa_key_cipher)::encrypted::base64(aes_password_cipher)`
+
+> 登录页引用 `session-encrypt.js` → 新格式（v4/v5）；引用 `jsencrypt.3.3.2.min.js` → v3 旧格式。
+> 判断失败时按 v4/v5 处理，避免对新版本产生回归。
 
 响应：
 
@@ -255,10 +277,10 @@ Cookie: X-JMS-LUNA-ORG=...; X-JMS-ORG=...; django_language=zh-hans; jms_sessioni
 
 ### 6.3 消息协议
 
-JSON 信封：
+**JumpServer v3 / v4（JSON 文本帧）**：
 
 ```json
-{ "id": "", "type": "TERMINAL_DATA", "data": "base64(...)" }
+{ "id": "<服务端 CONNECT 分配的 id>", "type": "TERMINAL_DATA", "data": "原始文本" }
 ```
 
 关键消息类型：
@@ -266,11 +288,48 @@ JSON 信封：
 | 类型 | 方向 | 说明 |
 |------|------|------|
 | `CONNECT` | 服务端 → 客户端 | 携带服务端分配的终端 id，后续上行消息 id 必须复用 |
-| `TERMINAL_INIT` | 客户端 → 服务端 | 发送初始终端尺寸 `{cols, rows, code:""}` |
-| `TERMINAL_DATA` | 双向 | data 为 base64 编码的字节流 |
-| `TERMINAL_RESIZE` | 客户端 → 服务端 | 调整终端尺寸 |
+| `TERMINAL_INIT` | 客户端 → 服务端 | 发送初始终端尺寸 `{cols, rows, code:""}`；`id` 必须是 CONNECT 的 id |
+| `TERMINAL_DATA` | 双向 | `data` 为原始文本（不是 base64） |
+| `TERMINAL_RESIZE` | 客户端 → 服务端 | 调整终端尺寸 `{cols, rows}` |
 | `PING` / `PONG` | 双向 | 心跳 |
 | `CLOSE` | 服务端 → 客户端 | 连接关闭 |
+
+终端输出由服务端以 **WebSocket 二进制帧** 下发，客户端应原样写入终端。
+ZMODEM 等二进制输入同样直接发二进制帧，服务端会作为 `TERMINAL_BINARY` 写入。
+
+**JumpServer v5（二进制信封）**：
+
+```
+[0x01][type(1B)][payload_len(4B BE)][payload...]
+```
+
+| type | 方向 | payload |
+|------|------|---------|
+| `0x01` | C→S | `[terminal_id(4B BE)][原始输入]` |
+| `0x02` | S→C | `[terminal_id(4B BE)][终端输出]` |
+| `0x03` | 双向 | JSON `{terminalId, command, params, requestId, timestamp}` |
+| `0x04` | S→C | JSON 错误 `{code, message, terminalId, requestId, timestamp}` |
+| `0x06` | C→S | JSON `{requestId, params:{rows, cols, type}}`，分配 terminalId |
+| `0x07` | C→S | JSON `{terminalId, requestId, reason}` |
+
+握手：服务端先以 `0x03` 命令信封发送 `command="CONNECT"`（`params` 为 `{id,type,data}`）；
+客户端随后发送 `0x06` 创建终端，服务端以 `command="created"` 回传 `terminalId`，此后输入/输出都带该 id。
+
+---
+
+### 6.4 文件传输通道
+
+**JumpServer v4 / v5**：`/koko/ws/sftp/?token=<connect_token_id>`，JSON 文本消息 +
+二进制传输帧（`[0x01][u32 BE jsonLen][json header][raw]`）。
+
+**JumpServer v3**：没有 `/koko/ws/sftp/`，使用 elfinder：
+
+1. 建立 `/koko/ws/elfinder/?token=<connect_token_id>` WebSocket，服务端 `CONNECT` 消息的
+   `id` 即 `sid`；
+2. 所有文件操作向 `/koko/elfinder/connector/<sid>/` 发 HTTP 表单 POST（必须携带 `sid` 字段和登录 Cookie），
+   使用标准 elFinder 2.x 命令：`open` / `ls` / `file` / `upload` / `mkdir` / `rm` / `rename`。
+
+客户端优先尝试 Web SFTP，握手失败时自动回退 elfinder；两者都失败才报错。
 
 ---
 
