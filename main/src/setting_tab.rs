@@ -114,7 +114,7 @@ impl SettingsPanel {
         }
     }
 
-    fn setting_pages(&self, _window: &mut Window, _cx: &App) -> Vec<SettingPage> {
+    fn setting_pages(&self, _window: &mut Window, cx: &App) -> Vec<SettingPage> {
         let default_settings = AppSettings::default();
         let default_system_hotkey = AppSettings::default().current_system_hotkey().to_string();
 
@@ -195,17 +195,7 @@ impl SettingsPanel {
                             SettingItem::new(
                                 t!("Settings.General.Font.font_family"),
                                 SettingField::dropdown(
-                                    vec![
-                                        ("system-ui".into(), "System UI".into()),
-                                        ("Inter".into(), "Inter".into()),
-                                        ("SF Pro".into(), "SF Pro".into()),
-                                        ("Segoe UI".into(), "Segoe UI".into()),
-                                        ("PingFang SC".into(), "PingFang SC".into()),
-                                        ("Microsoft YaHei".into(), "Microsoft YaHei".into()),
-                                        ("JetBrains Mono".into(), "JetBrains Mono".into()),
-                                        ("Menlo".into(), "Menlo".into()),
-                                        ("Consolas".into(), "Consolas".into()),
-                                    ],
+                                    ui_font_options(cx),
                                     |cx: &App| {
                                         SharedString::from(
                                             AppSettings::global(cx).font_family.clone(),
@@ -296,7 +286,7 @@ impl SettingsPanel {
                                 SettingItem::new(
                                     t!("Settings.General.Terminal.font_family"),
                                     SettingField::dropdown(
-                                        terminal_font_options(_cx),
+                                        terminal_font_options(cx),
                                         |cx: &App| {
                                             SharedString::from(
                                                 AppSettings::global(cx)
@@ -501,7 +491,7 @@ impl SettingsPanel {
                                     t!("Settings.General.Terminal.sync_path_desc").to_string(),
                                 ),
                             ];
-                            if AppSettings::global(_cx).terminal_confirm_high_risk_command {
+                            if AppSettings::global(cx).terminal_confirm_high_risk_command {
                                 items.push(SettingItem::render(move |_options, _window, cx| {
                                     render_high_risk_command_settings_item(cx)
                                 }));
@@ -675,6 +665,39 @@ fn terminal_font_options(cx: &App) -> Vec<(SharedString, SharedString)> {
         families.insert(0, SharedString::from(current));
     }
     families.into_iter().map(|f| (f.clone(), f)).collect()
+}
+
+/// UI 字体的下拉候选：只列出当前平台确实存在的字体族。
+///
+/// 旧实现把所有平台的字体混在一张表里，Windows 上也会出现 PingFang SC /
+/// SF Pro 这类 macOS 专有家族；选中它们只会退回系统默认字体，等于无效选项。
+fn ui_font_options(cx: &App) -> Vec<(SharedString, SharedString)> {
+    let mut families: Vec<SharedString> = vec!["system-ui".into(), "Inter".into()];
+    // 默认字体（AppSettings::default().font_family）必须在候选表里，
+    // 否则点“重置”后下拉框会显示为空。
+    let default_font = AppSettings::default().font_family;
+    if !default_font.is_empty() && !families.iter().any(|f| f.as_ref() == default_font) {
+        families.push(SharedString::from(default_font));
+    }
+    let platform: &[&str] = if cfg!(target_os = "macos") {
+        &["SF Pro", "PingFang SC", "JetBrains Mono", "Menlo"]
+    } else if cfg!(target_os = "windows") {
+        &["Segoe UI", "Microsoft YaHei", "JetBrains Mono", "Consolas"]
+    } else {
+        &["DejaVu Sans", "Noto Sans CJK SC", "JetBrains Mono"]
+    };
+    families.extend(platform.iter().map(|name| SharedString::from(*name)));
+
+    // 保留已保存但不在候选表里的值（例如旧版本在 Windows 上选了 PingFang SC），
+    // 否则下拉框会显示为空，用户无法从 UI 里改回其他字体。
+    let current = AppSettings::global(cx).font_family.clone();
+    if !current.is_empty() && !families.iter().any(|f| f.as_ref() == current) {
+        families.insert(0, SharedString::from(current));
+    }
+    families
+        .into_iter()
+        .map(|family| (family.clone(), family))
+        .collect()
 }
 
 fn render_global_proxy_settings_item(cx: &mut App) -> gpui::AnyElement {

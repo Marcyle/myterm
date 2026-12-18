@@ -120,6 +120,9 @@ pub fn nerd_font_fallbacks() -> Vec<SharedString> {
 /// 顺序：本平台常见等宽字体 → Nerd Font 图标字体 → Emoji / CJK 字体。
 /// Nerd Font 必须排在 CJK 字体之前：部分中文字体在私用区也有映射，
 /// 若排在前面会把图标字形“抢”成乱码或空白。
+///
+/// CJK 字体按平台分开：macOS 用 PingFang 系，Windows 用 YaHei 系，
+/// 不跨平台混挂（Windows 上没有 PingFang，挂上去也只是无效条目）。
 pub fn default_font_fallbacks() -> Vec<SharedString> {
     let mut fallbacks: Vec<SharedString> = if cfg!(target_os = "macos") {
         vec![
@@ -158,13 +161,13 @@ pub fn default_font_fallbacks() -> Vec<SharedString> {
             "Heiti SC".into(),
         ]);
     } else if cfg!(target_os = "windows") {
+        // Windows 10/11 自带 Microsoft YaHei(UI)，已覆盖简体中文；
+        // SimHei / DengXian / SimSun 在精简安装或非中文系统上未必存在，
+        // 与 YaHei 字形重复，不再挂这条冗余 fallback。
         fallbacks.extend([
             "Segoe UI Emoji".into(),
             "Microsoft YaHei UI".into(),
             "Microsoft YaHei".into(),
-            "SimHei".into(),
-            "DengXian".into(),
-            "SimSun".into(),
         ]);
     } else {
         fallbacks.extend([
@@ -586,5 +589,24 @@ impl TerminalTheme {
                 "IBM Plex Mono",
             ]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PingFang 系是 macOS 专有字体：挂在非 macOS 的 fallback 链里只会
+    /// 白占一个槽位，必须由平台分支保证不泄漏。
+    #[test]
+    fn non_macos_fallbacks_never_list_pingfang() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let fallbacks = default_font_fallbacks();
+        assert!(
+            !fallbacks.iter().any(|f| f.starts_with("PingFang")),
+            "非 macOS 平台不应挂 PingFang 系字体: {fallbacks:?}"
+        );
     }
 }
