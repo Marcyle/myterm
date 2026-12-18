@@ -333,12 +333,10 @@ impl JmsAssetTreePanel {
             let asset_id_for_params = asset_id.clone();
             let account_name_for_params = account_display.clone();
             let account_id_for_params = account.id.clone();
-            // JumpServer v4/v5 要求使用 account.id (UUID)，若无 ID 则使用 username/name
-            let account_token_param = if !account.id.is_empty() {
-                account.id.clone()
-            } else {
-                account_display.clone()
-            };
+            // connect-token 的 `account` 按各版本的 Account.alias 校验：
+            // v3 是账号名，v4/v5 是账号 ID，虚拟账号是 @INPUT 等。
+            // `token_param` 优先返回接口给出的 alias，再依次回退 id / 名称 / 用户名。
+            let account_token_param = account.token_param().to_string();
 
             let result = cx
                 .background_executor()
@@ -1010,6 +1008,7 @@ mod tests {
         let mut is_busy = true;
         let mut pending_accounts = vec![jms::JmsAssetAccount {
             id: "1".into(),
+            alias: "root".into(),
             name: "root".into(),
             username: "root".into(),
             privileged: true,
@@ -1052,6 +1051,7 @@ mod tests {
         let mut is_busy = true;
         let mut pending_accounts = vec![jms::JmsAssetAccount {
             id: "1".into(),
+            alias: "root".into(),
             name: "root".into(),
             username: "root".into(),
             privileged: true,

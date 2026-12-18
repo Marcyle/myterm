@@ -12,13 +12,14 @@
 | 登录接口 | `/core/auth/login/`（相同） | `/core/auth/login/`（相同） |
 | 密码密文格式 | `key:password`（单个 `:`） | `key::encrypted::password` |
 | 登录后入口 | `/ui/` | `/luna/` |
-| 资产树 / 账号 / connect-token | 相同 | 相同 |
+| 资产树 / 账号 / connect-token | 相同；`account` 传账号 `alias`（等于账号名） | 相同；`account` 传账号 `alias`（等于账号 ID） |
 | Koko 终端 | JSON 文本帧 | v4 JSON 文本帧；v5 二进制信封 |
 | 文件传输 | elfinder（`/koko/elfinder/` + HTTP 连接器） | `/koko/ws/sftp/` |
 | Koko connect-ticket | 不存在（自动跳过） | v5 可选；v4 404 时自动跳过 |
 
 版本判断：登录页引用 `session-encrypt.js` 视为 v4/v5，引用 `jsencrypt` 视为 v3。
 文件通道优先尝试 `/koko/ws/sftp/`，握手失败（v3 上路由不存在）时自动回退 elfinder。
+账号列表返回的 `alias` 已按版本归一：connect-token 的 `account` 参数统一传 `alias` 即可兼容 v3/v4/v5。
 
 ---
 
@@ -180,12 +181,14 @@ GET /api/v1/assets/assets/<asset_id>/ HTTP/1.1
   "accounts": [
     {
       "id": "ad1eee94-79db-4ff0-b137-de77f79542d6",
+      "alias": "zhaojh",
       "name": "zhaojh",
       "username": "zhaojh",
       "secret_type": { "value": "password", "label": "Password" }
     },
     {
       "id": "eecc9342-2834-4724-8bdc-230bc374a0c8",
+      "alias": "yw",
       "name": "yw",
       "username": "yw",
       "secret_type": { "value": "ssh_key", "label": "SSH Key" }
@@ -196,7 +199,8 @@ GET /api/v1/assets/assets/<asset_id>/ HTTP/1.1
 
 ### 4.2 账号字段说明
 
-- `name` / `username`：在大多数情况下相同，**connect-token 请求中使用 `name` 作为 account 参数**；
+- `alias`：**connect-token 请求中作为 `account` 参数使用的稳定标识**。各版本含义不同：v3 等于账号名（`name`），v4/v5 等于账号 UUID（`id`）；虚拟账号为 `@INPUT`、`@USER` 等。v3 上 `account` 传 `id` 会报 `perm_account_invalid`（账号未找到），v4/v5 上改传 `name` 同样会被拒绝；
+- `name` / `username`：显示用名称 / 登录用户名，二者通常相同，**不要**直接拿来做 `account` 参数；
 - `secret_type.value`：`password` / `ssh_key`，决定后端使用密码或私钥连接目标资产。
 
 ---
@@ -233,7 +237,7 @@ Referer: https://jms.txxy.com/luna/?oid=...
 
 注意：
 
-- `account` 使用账号的 `name` 字段；
+- `account` 使用账号的 `alias` 字段（v3 为账号名，v4/v5 为账号 ID），不要硬编码 `id` 或 `name`；
 - `connect_method` 对于 SSH Web CLI 固定为 `web_cli`；
 - 必须有 `X-CSRFToken` 和正确的 `Cookie`，否则返回 `403 CSRF Failed`。
 

@@ -383,6 +383,13 @@ fn default_protocol() -> String {
 pub struct JmsAssetAccount {
     /// 账号 ID
     pub id: String,
+    /// 账号别名（connect-token 的 `account` 参数按此校验）
+    ///
+    /// 不同版本的取值不同：v3 是账号名（`Account.alias` 返回 `name`），
+    /// v4/v5 是账号 ID（`Account.alias` 返回 `str(id)`），
+    /// 虚拟账号（@INPUT/@USER 等）则是该特殊用户名。
+    #[serde(default)]
+    pub alias: String,
     /// 账号名（如 root, admin）
     #[serde(default)]
     pub name: String,
@@ -395,6 +402,24 @@ pub struct JmsAssetAccount {
     /// 是否活跃（JumpServer 字段名为 is_active）
     #[serde(default, alias = "is_active")]
     pub active: bool,
+}
+
+impl JmsAssetAccount {
+    /// 创建 connect-token 时传给服务端的账号标识。
+    ///
+    /// 服务端最终按 `Account.alias` 校验，因此优先使用接口返回的 alias；
+    /// 老版本接口若没有该字段，再退回 ID / 名称 / 用户名。
+    pub fn token_param(&self) -> &str {
+        if !self.alias.is_empty() {
+            &self.alias
+        } else if !self.id.is_empty() {
+            &self.id
+        } else if !self.name.is_empty() {
+            &self.name
+        } else {
+            &self.username
+        }
+    }
 }
 
 #[cfg(test)]

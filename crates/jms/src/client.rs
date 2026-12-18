@@ -455,16 +455,6 @@ impl JmsClient {
         )))
     }
 
-    /// 创建 Koko 连接 token（用于 WebSocket 终端）
-    async fn raw_create_connect_token(
-        &mut self,
-        asset_id: &str,
-        account: &str,
-    ) -> Result<JmsConnectToken, JmsError> {
-        self.raw_create_connect_token_with(asset_id, account, "ssh", "web_cli")
-            .await
-    }
-
     /// 申请指定协议/连接方式的 connect token（SFTP 用 `sftp` + `web_sftp`）。
     pub async fn create_connect_token_for(
         &mut self,
@@ -473,7 +463,7 @@ impl JmsClient {
         protocol: &str,
         connect_method: &str,
     ) -> Result<JmsConnectToken, JmsError> {
-        self.raw_create_connect_token_with(asset_id, account, protocol, connect_method)
+        self.create_token_with_fallback(asset_id, account, protocol, connect_method)
             .await
     }
 
@@ -514,59 +504,90 @@ impl JmsClient {
         }
     }
 
+    /// 是否为账号标识不被服务端接受（各版本对 `account` 的校验字段不同）。
+    fn is_account_invalid(err: &JmsError) -> bool {
+        matches!(err, JmsError::ApiError(msg) if msg.contains("perm_account_invalid"))
+    }
+
+    /// 根据资产账号列表，为 connect-token 生成候选账号标识。
+    ///
+    /// JumpServer 各版本最终都用 `Account.alias` 匹配：
+    /// - v3：alias == 账号名（`Account.alias` 返回 `name`）
+    /// - v4/v5：alias == 账号 ID（`Account.alias` 返回 `str(id)`）
+    /// - 虚拟账号：alias == `@INPUT` / `@USER` 等特殊用户名
+    ///
+    /// 因此优先尝试 alias，再用名称、用户名、ID 兜底。
+    fn account_token_candidates(accounts: &[JmsAssetAccount], account: &str) -> Vec<String> {
+        let Some(target) = accounts.iter().find(|a| {
+            a.id == account || a.alias == account || a.name == account || a.username == account
+        }) else {
+            return Vec::new();
+        };
+
+        let mut candidates = Vec::new();
+        for candidate in [&target.alias, &target.name, &target.username, &target.id] {
+            if candidate.is_empty() || candidate.as_str() == account {
+                continue;
+            }
+            if !candidates
+                .iter()
+                .any(|c: &String| c.as_str() == candidate.as_str())
+            {
+                candidates.push(candidate.clone());
+            }
+        }
+        candidates
+    }
+
+    /// 创建 connect token，账号标识被拒时自动在 ID/名称/用户名/alias 之间重试。
+    async fn create_token_with_fallback(
+        &mut self,
+        asset_id: &str,
+        account: &str,
+        protocol: &str,
+        connect_method: &str,
+    ) -> Result<JmsConnectToken, JmsError> {
+        let first = self
+            .raw_create_connect_token_with(asset_id, account, protocol, connect_method)
+            .await;
+        let first_err = match first {
+            Ok(token) => return Ok(token),
+            Err(err) if Self::is_account_invalid(&err) => err,
+            Err(err) => return Err(err),
+        };
+
+        let accounts = self.list_asset_accounts(asset_id).await.unwrap_or_default();
+        let mut last_err = first_err;
+        for candidate in Self::account_token_candidates(&accounts, account) {
+            tracing::info!(
+                "账号标识 '{}' 不被服务端接受，改用 '{}' 重试创建连接 token",
+                account,
+                candidate
+            );
+            match self
+                .raw_create_connect_token_with(asset_id, &candidate, protocol, connect_method)
+                .await
+            {
+                Ok(token) => return Ok(token),
+                Err(err) if Self::is_account_invalid(&err) => last_err = err,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err)
+    }
+
     /// 创建 Koko 连接 token（用于 WebSocket 终端）
     ///
-    /// `account` 可以是账号 ID（UUID）或账号名称。若直接使用 `account` 请求遇到
-    /// `perm_account_invalid`（例如 JumpServer v4/v5 强要求账号 ID，或旧版强要求账号名），
-    /// 会自动查询资产绑定的账号列表并在名称和 ID 之间转换重试。
+    /// `account` 可以是账号 ID、账号名、用户名或 alias。服务端各版本校验的标识不同
+    /// （v3 校验账号名，v4/v5 校验账号 ID），遇到 `perm_account_invalid` 时会自动
+    /// 查询资产账号列表并在这些标识之间转换重试。
     pub async fn create_connect_token(
         &mut self,
         asset_id: &str,
         account: &str,
     ) -> Result<JmsConnectToken, JmsError> {
-        let is_uuid = uuid::Uuid::parse_str(account).is_ok();
-
-        match self.raw_create_connect_token(asset_id, account).await {
-            Ok(token) => Ok(token),
-            Err(e) => {
-                let is_account_invalid = match &e {
-                    JmsError::ApiError(msg) => msg.contains("perm_account_invalid"),
-                    _ => false,
-                };
-                if is_account_invalid {
-                    if let Ok(accounts) = self.list_asset_accounts(asset_id).await {
-                        let target_alias = if !is_uuid {
-                            // 传入的是账号名 -> 寻找其对应的 UUID
-                            accounts
-                                .iter()
-                                .find(|a| a.name == account || a.username == account)
-                                .map(|a| a.id.as_str())
-                        } else {
-                            // 传入的是 UUID -> 寻找其对应的 username / name
-                            accounts.iter().find(|a| a.id == account).map(|a| {
-                                if !a.username.is_empty() {
-                                    a.username.as_str()
-                                } else {
-                                    a.name.as_str()
-                                }
-                            })
-                        };
-
-                        if let Some(target) = target_alias {
-                            if target != account {
-                                tracing::info!(
-                                    "使用账号别名 '{}' 重试创建连接 token (原参数: '{}')",
-                                    target,
-                                    account
-                                );
-                                return self.raw_create_connect_token(asset_id, target).await;
-                            }
-                        }
-                    }
-                }
-                Err(e)
-            }
-        }
+        self.create_token_with_fallback(asset_id, account, "ssh", "web_cli")
+            .await
     }
 
     /// 请求 Koko connect-ticket 临时连接凭证（JumpServer v5 使用）
@@ -1656,5 +1677,41 @@ mod tests {
             JmsClient::extract_login_error(errorlist_html),
             Some("验证码错误".to_string())
         );
+    }
+
+    fn account(
+        id: &str,
+        alias: &str,
+        name: &str,
+        username: &str,
+    ) -> crate::models::JmsAssetAccount {
+        crate::models::JmsAssetAccount {
+            id: id.into(),
+            alias: alias.into(),
+            name: name.into(),
+            username: username.into(),
+            privileged: false,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn account_token_candidates_follow_version_alias() {
+        // v3：alias == 账号名，传入账号 ID 时应改试账号名/用户名
+        let v3 = vec![account("u1", "研发高级用户", "研发高级用户", "superdev")];
+        assert_eq!(
+            JmsClient::account_token_candidates(&v3, "u1"),
+            vec!["研发高级用户".to_string(), "superdev".to_string()]
+        );
+
+        // v4/v5：alias == 账号 ID，传入 ID 即正确，后续候选仅作兜底
+        let v5 = vec![account("u1", "u1", "研发高级用户", "superdev")];
+        assert_eq!(
+            JmsClient::account_token_candidates(&v5, "u1"),
+            vec!["研发高级用户".to_string(), "superdev".to_string()]
+        );
+
+        // 列表里找不到该账号时不产生候选
+        assert!(JmsClient::account_token_candidates(&v5, "nope").is_empty());
     }
 }
