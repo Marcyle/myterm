@@ -743,6 +743,8 @@ pub struct Terminal {
 
     /// 连接类型
     connection_kind: TerminalConnectionKind,
+    /// 是否成功建立过连接。用于区分「JMS 占位终端」与「连接后断链」。
+    ever_connected: bool,
 }
 
 #[derive(Clone)]
@@ -847,6 +849,7 @@ impl Terminal {
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,
+            ever_connected: false,
         }
     }
 
@@ -936,6 +939,7 @@ impl Terminal {
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,
+            ever_connected: true,
         })
     }
 
@@ -1046,6 +1050,7 @@ impl Terminal {
             connection_generation,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Ssh,
+            ever_connected: false,
         }
     }
 
@@ -1108,6 +1113,7 @@ impl Terminal {
             connection_generation,
             koko_connect_cancel: Some(koko_connect_cancel),
             connection_kind: TerminalConnectionKind::JmsKoko,
+            ever_connected: false,
         }
     }
 
@@ -1152,6 +1158,7 @@ impl Terminal {
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::JmsKoko,
+            ever_connected: false,
         }
     }
 
@@ -1283,6 +1290,7 @@ impl Terminal {
         match result {
             Ok(Ok(backend)) => {
                 self.connection_state = ConnectionState::Connected;
+                self.ever_connected = true;
                 self.set_connection_active(true, cx);
                 self.term.lock().resize(TermDimensions {
                     cols: self.cols,
@@ -1567,6 +1575,7 @@ impl Terminal {
         match result {
             Ok(Ok(backend)) => {
                 self.connection_state = ConnectionState::Connected;
+                self.ever_connected = true;
                 self.set_connection_active(true, cx);
                 // 连接后重新调整终端大小
                 self.term.lock().resize(TermDimensions {
@@ -1822,6 +1831,16 @@ impl Terminal {
     /// 是否可以重连
     pub fn can_reconnect(&self) -> bool {
         self.ssh_config.is_some()
+    }
+
+    /// 是否为 JMS 占位终端(登录后尚未选择资产,而非常断开)
+    pub fn is_jms_placeholder(&self) -> bool {
+        self.connection_kind == TerminalConnectionKind::JmsKoko
+            && !self.ever_connected
+            && matches!(
+                self.connection_state,
+                ConnectionState::Disconnected { error: None }
+            )
     }
 
     /// 写入数据到终端
@@ -2667,6 +2686,7 @@ mod tests {
             connection_generation: 1,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Ssh,
+            ever_connected: false,
         };
 
         let mut processor: Processor<StdSyncHandler> = Processor::new();
@@ -2689,8 +2709,7 @@ mod tests {
     /// 构造一个不连后端的 Terminal，供需要真实 grid 的测试使用。
     fn test_terminal_for_grid(cols: usize, rows: usize) -> Terminal {
         let (event_tx, _event_rx) = unbounded_channel();
-        let (term, event_proxy, _colors) =
-            Terminal::create_term(cols, rows, event_tx.clone(), 100);
+        let (term, event_proxy, _colors) = Terminal::create_term(cols, rows, event_tx.clone(), 100);
         Terminal {
             term,
             backend: None,
@@ -2718,6 +2737,7 @@ mod tests {
             connection_generation: 1,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,
+            ever_connected: false,
         }
     }
 
@@ -2728,10 +2748,7 @@ mod tests {
         processor.advance(&mut *terminal.term.lock(), b"$ ");
 
         let anchor = terminal.text_anchor();
-        processor.advance(
-            &mut *terminal.term.lock(),
-            b"echo hi\r\nhi\r\n$ ",
-        );
+        processor.advance(&mut *terminal.term.lock(), b"echo hi\r\nhi\r\n$ ");
 
         let captured = terminal.text_since(anchor, 20);
         assert!(
@@ -2804,9 +2821,24 @@ mod tests {
         let _ = terminal.text_since(anchor, 10);
 
         let term = terminal.term.lock();
+        assert!(term.selection.is_some(), "捕获文本后应恢复用户原有选区");
+    }
+
+    #[test]
+    fn jms_placeholder_lasts_until_first_successful_connection() {
+        let mut terminal = test_terminal_for_grid(80, 24);
+        terminal.connection_kind = TerminalConnectionKind::JmsKoko;
+        terminal.connection_state = ConnectionState::Disconnected { error: None };
+
         assert!(
-            term.selection.is_some(),
-            "捕获文本后应恢复用户原有选区"
+            terminal.is_jms_placeholder(),
+            "从未连接过的 JMS 终端应视为占位终端"
+        );
+
+        terminal.ever_connected = true;
+        assert!(
+            !terminal.is_jms_placeholder(),
+            "连接成功后再断链不应再被当成占位终端"
         );
     }
 }
@@ -2835,4 +2867,3 @@ impl Dimensions for TermDimensions {
         self.cols
     }
 }
-

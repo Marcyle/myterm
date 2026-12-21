@@ -1083,6 +1083,21 @@ SshSession:
     zh-CN: 重新连接
     zh-HK: 重新連接
 
+# JumpServer 会话
+JmsSession:
+  connection_lost:
+    en: Session Disconnected
+    zh-CN: 会话已断开
+    zh-HK: 會話已斷開
+  establishing:
+    en: Establishing JumpServer session...
+    zh-CN: 正在建立 JumpServer 会话...
+    zh-HK: 正在建立 JumpServer 會話...
+  disconnected:
+    en: The JumpServer session has expired or been disconnected. Reconnect to this asset to continue.
+    zh-CN: JumpServer 会话已超时或断开，请重新连接该资产后继续。
+    zh-HK: JumpServer 會話已逾時或斷開，請重新連接該資產後繼續。
+
 # 文件管理器
 FileManager:
   title:

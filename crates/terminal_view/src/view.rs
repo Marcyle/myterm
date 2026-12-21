@@ -4969,14 +4969,9 @@ impl TerminalView {
         menu
     }
 
-    /// 是否为 JMS 占位终端(尚未连接任何资产:JmsKoko + Disconnected 且无错误)
+    /// 是否为 JMS 占位终端(尚未连接任何资产:JmsKoko 且从未成功连接过)
     fn is_jms_placeholder(&self, cx: &App) -> bool {
-        let term = self.terminal.read(cx);
-        term.connection_kind() == TerminalConnectionKind::JmsKoko
-            && matches!(
-                term.connection_state(),
-                ConnectionState::Disconnected { error: None }
-            )
+        self.terminal.read(cx).is_jms_placeholder()
     }
 
     /// JMS 占位终端的引导提示(请从左侧资产树选择资产)
@@ -5017,12 +5012,18 @@ impl TerminalView {
             )
     }
 
+    /// 断链/连接中遮罩色:半透明中性灰,盖在终端上让断链状态一眼可辨。
+    fn connection_overlay_scrim() -> Hsla {
+        hsla(0.0, 0.0, 0.5, 0.45)
+    }
+
     fn render_connection_overlay(
         &self,
         can_reconnect: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let connection_state = self.terminal.read(cx).connection_state().clone();
+        let is_jms = self.terminal.read(cx).connection_kind() == TerminalConnectionKind::JmsKoko;
         let is_connecting = matches!(connection_state, ConnectionState::Connecting);
         let error_msg = match &connection_state {
             ConnectionState::Disconnected { error } => error.clone(),
@@ -5037,7 +5038,7 @@ impl TerminalView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(cx.theme().overlay)
+            .bg(Self::connection_overlay_scrim())
             .child(
                 div()
                     .flex()
@@ -5077,6 +5078,8 @@ impl TerminalView {
                                     .text_color(cx.theme().foreground)
                                     .child(if is_connecting {
                                         t!("SshSession.connecting")
+                                    } else if is_jms {
+                                        t!("JmsSession.connection_lost")
                                     } else {
                                         t!("SshSession.connection_lost")
                                     }),
@@ -5098,7 +5101,13 @@ impl TerminalView {
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(if is_connecting {
-                                t!("SshSession.establishing")
+                                if is_jms {
+                                    t!("JmsSession.establishing")
+                                } else {
+                                    t!("SshSession.establishing")
+                                }
+                            } else if is_jms {
+                                t!("JmsSession.disconnected")
                             } else {
                                 t!("SshSession.disconnected")
                             }),
