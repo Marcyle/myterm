@@ -10,6 +10,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::list::{List, ListDelegate, ListState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::popover::Popover;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme, Icon, IconName, IndexPath, InteractiveElementExt as _, Selectable, Sizable, Size,
     h_flex, v_flex,
@@ -122,6 +123,13 @@ pub trait TabContent: EventEmitter<TabContentEvent> + Render + Focusable {
     /// Get the tab title
     fn title(&self, cx: &App) -> SharedString;
 
+    /// Get optional hover tooltip for the tab.
+    /// When `None`, the tab bar falls back to showing the full tab title,
+    /// so truncated tabs always reveal their complete title on hover.
+    fn tooltip(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
+
     /// Get optional icon for the tab
     fn icon(&self, cx: &App) -> Option<Icon> {
         None
@@ -175,6 +183,7 @@ pub trait TabContentView: 'static + Send + Sync {
     fn content_key(&self, cx: &App) -> &'static str;
     fn content_id(&self, cx: &App) -> EntityId;
     fn title(&self, cx: &App) -> SharedString;
+    fn tooltip(&self, cx: &App) -> Option<SharedString>;
     fn icon(&self, cx: &App) -> Option<Icon>;
     fn font_weight(&self, cx: &App) -> FontWeight;
     fn closeable(&self, cx: &App) -> bool;
@@ -199,6 +208,10 @@ impl<T: TabContent> TabContentView for Entity<T> {
 
     fn title(&self, cx: &App) -> SharedString {
         self.read(cx).title(cx)
+    }
+
+    fn tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).tooltip(cx)
     }
 
     fn icon(&self, cx: &App) -> Option<Icon> {
@@ -1696,6 +1709,10 @@ impl TabContainer {
             // Pinned tab (fixed, not scrollable)
             .when_some(self.pinned_tab.as_ref(), |this, pinned| {
                 let pinned_title = pinned.content().title(cx);
+                let pinned_tooltip = pinned
+                    .content()
+                    .tooltip(cx)
+                    .unwrap_or_else(|| pinned_title.clone());
                 let pinned_icon = pinned.content().icon(cx);
                 let is_pinned_active = self.pinned_tab_active;
                 let view_for_pinned = view.clone();
@@ -1704,6 +1721,11 @@ impl TabContainer {
                 this.child(
                     div()
                         .id("pinned-tab")
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(pinned_tooltip.clone())
+                                .max_w(px(420.))
+                                .build(window, cx)
+                        })
                         .flex()
                         .flex_shrink_0()
                         .overflow_hidden()
@@ -1821,6 +1843,10 @@ impl TabContainer {
                     )
                     .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
                         let title = tab.content().title(cx);
+                        let tooltip = tab
+                            .content()
+                            .tooltip(cx)
+                            .unwrap_or_else(|| title.clone());
                         let icon = tab.content().icon(cx);
                         let font_weight = tab.content().font_weight(cx);
                         let closeable = tab.content().closeable(cx);
@@ -1831,6 +1857,11 @@ impl TabContainer {
 
                         div()
                             .id(idx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone())
+                                    .max_w(px(420.))
+                                    .build(window, cx)
+                            })
                             .flex()
                             .flex_shrink_0()
                             .overflow_hidden()

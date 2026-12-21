@@ -1297,7 +1297,7 @@ pub struct TerminalView {
     // ====== 标签页与分屏标识 ======
     /// 标签页序号（用于多实例显示）
     tab_index: Option<usize>,
-    /// 分屏序号（用于在连接标题后显示 Tab1/Tab2...）
+    /// 分屏序号（用于分屏标题栏展示 `#N`，首屏为 `None`）
     pane_index: Option<usize>,
 
     // ====== 用户偏好设置（可运行时切换） ======
@@ -1672,6 +1672,7 @@ impl TerminalView {
                     asset_id: None,
                     account_name: None,
                     account_id: None,
+                    asset_address: None,
                     ticket: None,
                 });
             // SFTP 用 `?asset=` 方式，token 不复用
@@ -3048,9 +3049,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// 设置分屏序号（用于在连接标题后显示 Tab1/Tab2...）
+    /// 设置分屏序号（用于分屏标题栏展示 `#N`）
     pub fn set_pane_index(&mut self, index: usize) {
         self.pane_index = Some(index);
+    }
+
+    /// 获取分屏序号（首屏为 `None`，按 1 展示为 `#1`）
+    pub fn pane_index(&self) -> Option<usize> {
+        self.pane_index
     }
 
     /// 获取当前工作目录（主要由 SSH 终端通过 OSC 7 更新）
@@ -3087,24 +3093,94 @@ impl TerminalView {
         self.koko_params.as_ref()
     }
 
-    /// Returns the JMS asset name for the pane title, without its account name.
-    fn jms_asset_name(&self, cx: &App) -> Option<String> {
-        if self.terminal.read(cx).connection_kind() != TerminalConnectionKind::JmsKoko {
-            return None;
-        }
-
-        let params = self.koko_params.as_ref()?;
-        let title = params.title.trim();
-        let mut asset_name = title.strip_prefix("[JMS] ").unwrap_or(title).trim();
-
-        if let Some(account_name) = params.account_name.as_deref() {
-            let suffix = format!(" ({account_name})");
-            if let Some(stripped) = asset_name.strip_suffix(&suffix) {
-                asset_name = stripped.trim();
+    /// 分屏标题栏展示的连接端点（`用户@地址`），避免与外层窗口标签页的连接名称重复。
+    fn pane_endpoint(&self, cx: &App) -> String {
+        let terminal = self.terminal.read(cx);
+        match terminal.connection_kind() {
+            TerminalConnectionKind::Ssh => {
+                if let Some(ssh) = terminal.ssh_config() {
+                    let config = &ssh.ssh_config;
+                    let endpoint = format_user_at_host(
+                        Some(&config.username),
+                        &config.host,
+                        Some(config.port),
+                    );
+                    if !endpoint.is_empty() {
+                        return endpoint;
+                    }
+                }
+                <TerminalView as TabContent>::title(self, cx).to_string()
+            }
+            TerminalConnectionKind::JmsKoko => {
+                if let Some(params) = self.koko_params.as_ref() {
+                    let (asset, parsed_account) =
+                        parse_jms_title(&params.title, params.account_name.as_deref());
+                    let account = params.account_name.as_deref().or(parsed_account.as_deref());
+                    let address = params
+                        .asset_address
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|address| !address.is_empty())
+                        .unwrap_or(&asset);
+                    let endpoint = format_user_at_host(account, address, None);
+                    if !endpoint.is_empty() {
+                        return endpoint;
+                    }
+                }
+                <TerminalView as TabContent>::title(self, cx).to_string()
+            }
+            TerminalConnectionKind::Local => {
+                let shell = self
+                    .local_config
+                    .as_ref()
+                    .and_then(|config| config.shell.as_deref())
+                    .map(str::trim)
+                    .filter(|shell| !shell.is_empty())
+                    .unwrap_or_else(|| terminal.title());
+                shell_program_name(shell).unwrap_or_else(|| "本地终端".to_string())
             }
         }
+    }
 
-        (!asset_name.is_empty()).then(|| asset_name.to_string())
+    /// 外层窗口标签页的悬浮提示：展示完整标签标题，并补充连接地址、资产名称与当前目录，
+    /// 避免标签页宽度有限、标题被省略号截断后无法查看完整信息。
+    pub fn tab_tooltip(&self, cx: &App) -> SharedString {
+        let title = <Self as TabContent>::title(self, cx).to_string();
+        let mut lines = vec![title.clone()];
+
+        let terminal = self.terminal.read(cx);
+        match terminal.connection_kind() {
+            TerminalConnectionKind::JmsKoko => {
+                if let Some(params) = self.koko_params.as_ref() {
+                    let (asset, _) =
+                        parse_jms_title(&params.title, params.account_name.as_deref());
+                    if !asset.is_empty() && !title.contains(&asset) {
+                        lines.push(format!("资产名称: {asset}"));
+                    }
+                }
+                let endpoint = self.pane_endpoint(cx);
+                if !endpoint.is_empty() && !title.contains(&endpoint) {
+                    lines.push(format!("连接地址: {endpoint}"));
+                }
+            }
+            TerminalConnectionKind::Ssh => {
+                let endpoint = self.pane_endpoint(cx);
+                if !endpoint.is_empty() && !title.contains(&endpoint) {
+                    lines.push(format!("连接地址: {endpoint}"));
+                }
+            }
+            TerminalConnectionKind::Local => {}
+        }
+
+        if let Some(cwd) = terminal
+            .current_working_dir()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            lines.push(format!("当前目录: {cwd}"));
+        }
+
+        SharedString::from(lines.join("\n"))
     }
 
     /// Get all available themes
@@ -5809,6 +5885,68 @@ impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
 impl EventEmitter<PanelEvent> for TerminalView {}
 
+/// 格式化 `用户@地址`；端口非 22 时追加 `:端口` 以便区分不同端口的连接。
+fn format_user_at_host(user: Option<&str>, host: &str, port: Option<u16>) -> String {
+    let host = host.trim();
+    let host_with_port = match port.filter(|port| *port != 22 && *port != 0) {
+        Some(port) if !host.is_empty() => format!("{host}:{port}"),
+        _ => host.to_string(),
+    };
+    match user.map(str::trim).filter(|user| !user.is_empty()) {
+        Some(user) if !host_with_port.is_empty() => format!("{user}@{host_with_port}"),
+        Some(user) => user.to_string(),
+        None => host_with_port,
+    }
+}
+
+/// 从 `[JMS] 资产名 (账号)` 标题中拆出资产名与账号名（账号名优先取参数，缺失时从标题后缀解析）。
+fn parse_jms_title(title: &str, account_name: Option<&str>) -> (String, Option<String>) {
+    let title = title.trim();
+    let asset = title.strip_prefix("[JMS] ").unwrap_or(title).trim();
+    if let Some(account) = account_name
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        let suffix = format!(" ({account})");
+        let asset = asset
+            .strip_suffix(&suffix)
+            .or_else(|| (asset == format!("({account})")).then_some(""))
+            .unwrap_or(asset)
+            .trim();
+        return (asset.to_string(), Some(account.to_string()));
+    }
+    if let Some((head, tail)) = asset.rsplit_once(" (") {
+        if let Some(account) = tail.strip_suffix(')') {
+            let head = head.trim();
+            let account = account.trim();
+            if !head.is_empty() && !account.is_empty() {
+                return (head.to_string(), Some(account.to_string()));
+            }
+        }
+    }
+    (asset.to_string(), None)
+}
+
+/// 从 shell 路径或标题中提取简短程序名（如 `C:\...\powershell.exe` → `powershell`）。
+fn shell_program_name(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let looks_like_path =
+        raw.contains('/') || raw.contains('\\') || raw.to_ascii_lowercase().ends_with(".exe");
+    if !looks_like_path {
+        return Some(raw.to_string());
+    }
+    let file_name = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+}
+
 impl Panel for TerminalView {
     fn panel_name(&self) -> &'static str {
         "Terminal"
@@ -5836,22 +5974,36 @@ impl Panel for TerminalView {
     }
 
     fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label: AnyElement = if let Some(asset_name) = self.jms_asset_name(cx) {
-            asset_name.into_any_element()
-        } else {
-            <TerminalView as TabContent>::title(self, cx).into_any_element()
-        };
-        // 分屏标题栏:agent 图标 + 标题文本
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .child(self.tab_icon(cx))
-            .child(label)
-            .into_any_element()
+        let pane_number = self.pane_index.unwrap_or(0) + 1;
+        let endpoint = self.pane_endpoint(cx);
+
+        // 分屏标题栏：#N + 用户@地址，不再重复外层窗口标签页的连接名称与普通终端图标；
+        // 仅在检测到 Agent 运行时展示品牌图标。
+        let mut row = h_flex().gap_1p5().items_center().min_w_0();
+        if self.running_agent(cx).is_some() {
+            row = row.child(self.tab_icon(cx).with_size(Size::Small));
+        }
+        row.child(
+            div()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("#{pane_number}")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(endpoint),
+        )
+        .into_any_element()
     }
 
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        Some(<TerminalView as TabContent>::title(self, cx))
+    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
+        // 返回 None 让堆叠为标签的分屏也走 `Panel::title`，统一展示 `#N 用户@地址` 与 Agent 图标。
+        None
     }
 
     fn closable(&self, _cx: &App) -> bool {
@@ -5921,6 +6073,10 @@ impl TabContent for TerminalView {
         } else {
             SharedString::from(base_title)
         }
+    }
+
+    fn tooltip(&self, cx: &App) -> Option<SharedString> {
+        Some(self.tab_tooltip(cx))
     }
 
     fn icon(&self, cx: &App) -> Option<Icon> {
@@ -6490,12 +6646,13 @@ mod tests {
         MultilineShellStructure, TERMINAL_MIN_COLS, TERMINAL_MIN_ROWS, TerminalSurfaceSize,
         TerminalView, UnbracketedPasteHazard, batch_commands_for_paste,
         detect_multiline_shell_structure, detect_unbracketed_paste_hazard, encode_bracketed_paste,
-        encode_mouse_modifiers, has_multiline_shell_structure, has_unterminated_shell_quote,
-        high_risk_command_matches, history_prompt_available, history_prompt_dropdown_origin,
-        history_prompt_overlay_bounds, local_paste_lines, mouse_button_code, normalize_paste_text,
-        passthrough_paste, paste_wire_bytes, queue_allows_quiet_advance,
-        selection_drag_autoscroll_delta, sgr_mouse_button_report, sgr_mouse_mode_enabled,
-        sgr_mouse_wheel_report, should_advance_command_queue, should_confirm_local_terminal_close,
+        encode_mouse_modifiers, format_user_at_host, has_multiline_shell_structure,
+        has_unterminated_shell_quote, high_risk_command_matches, history_prompt_available,
+        history_prompt_dropdown_origin, history_prompt_overlay_bounds, local_paste_lines,
+        mouse_button_code, normalize_paste_text, parse_jms_title, passthrough_paste,
+        paste_wire_bytes, queue_allows_quiet_advance, selection_drag_autoscroll_delta,
+        sgr_mouse_button_report, sgr_mouse_mode_enabled, sgr_mouse_wheel_report,
+        shell_program_name, should_advance_command_queue, should_confirm_local_terminal_close,
         should_defer_inline_history_prompt_input_to_text_system, should_defer_sgr_left_press,
         should_dismiss_history_prompt_for_keystroke, should_dismiss_history_prompt_for_mouse,
         should_dismiss_history_prompt_for_scroll, should_reset_history_prompt_for_terminal_event,
@@ -7619,5 +7776,62 @@ done"
             &pending_display_offset
         ));
         assert_eq!(pending_display_offset.take(), None);
+    }
+
+    #[test]
+    fn pane_endpoint_formats_user_at_host_and_non_default_port() {
+        assert_eq!(
+            format_user_at_host(Some("root"), "192.168.197.247", Some(22)),
+            "root@192.168.197.247"
+        );
+        assert_eq!(
+            format_user_at_host(Some("admin"), "example.com", Some(2222)),
+            "admin@example.com:2222"
+        );
+        assert_eq!(
+            format_user_at_host(Some("  "), "10.0.0.1", None),
+            "10.0.0.1"
+        );
+        assert_eq!(format_user_at_host(None, "host", Some(0)), "host");
+        assert_eq!(format_user_at_host(Some("root"), "", None), "root");
+        assert_eq!(format_user_at_host(None, "  ", None), "");
+    }
+
+    #[test]
+    fn pane_endpoint_parses_jms_asset_and_account() {
+        assert_eq!(
+            parse_jms_title("[JMS] hwy_k8snode_192.168.197.247 (root)", Some("root")),
+            (
+                "hwy_k8snode_192.168.197.247".to_string(),
+                Some("root".to_string())
+            )
+        );
+        assert_eq!(
+            parse_jms_title("[JMS] 4楼测试机 (admin)", None),
+            ("4楼测试机".to_string(), Some("admin".to_string()))
+        );
+        assert_eq!(
+            parse_jms_title("asset-01", None),
+            ("asset-01".to_string(), None)
+        );
+        assert_eq!(
+            parse_jms_title("[JMS] (root)", Some("root")),
+            (String::new(), Some("root".to_string()))
+        );
+    }
+
+    #[test]
+    fn pane_endpoint_extracts_local_shell_program_name() {
+        assert_eq!(
+            shell_program_name(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Some("powershell".to_string())
+        );
+        assert_eq!(
+            shell_program_name("/usr/local/bin/pwsh"),
+            Some("pwsh".to_string())
+        );
+        assert_eq!(shell_program_name("zsh"), Some("zsh".to_string()));
+        assert_eq!(shell_program_name("cmd.exe"), Some("cmd".to_string()));
+        assert_eq!(shell_program_name("  "), None);
     }
 }

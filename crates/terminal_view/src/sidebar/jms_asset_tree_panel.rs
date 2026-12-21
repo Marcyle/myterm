@@ -316,6 +316,12 @@ impl JmsAssetTreePanel {
         let client = self.client.clone();
         let asset_id = self.pending_asset_id.clone();
         let asset_name = self.pending_asset_name.clone();
+        let asset_address = self
+            .search_results
+            .iter()
+            .chain(self.tree_roots.iter())
+            .find_map(|node| Self::find_asset_node_by_id(node, &asset_id))
+            .and_then(|node| node.node.address());
         let proxy = self.proxy.clone();
         let window_handle = window.window_handle();
 
@@ -367,6 +373,7 @@ impl JmsAssetTreePanel {
                         asset_id: Some(asset_id_for_params),
                         account_name: Some(account_name_for_params),
                         account_id: Some(account_id_for_params),
+                        asset_address,
                         ticket,
                     };
                     let params_fallback = params.clone();
@@ -451,8 +458,11 @@ impl JmsAssetTreePanel {
         }
     }
 
-    /// 按节点 ID 或 meta.data.id 查找资产名称,兼容搜索结果与树节点。
-    fn find_asset_by_id(node: &jms::JmsAssetTreeNode, asset_id: &str) -> Option<String> {
+    /// 按节点 ID 或 meta.data.id 查找资产节点,兼容搜索结果与树节点。
+    fn find_asset_node_by_id<'a>(
+        node: &'a jms::JmsAssetTreeNode,
+        asset_id: &str,
+    ) -> Option<&'a jms::JmsAssetTreeNode> {
         let meta_asset_id = node
             .node
             .meta
@@ -460,11 +470,16 @@ impl JmsAssetTreePanel {
             .map(|meta| meta.data.id.as_str())
             .filter(|id| !id.is_empty());
         if node.node.id == asset_id || meta_asset_id == Some(asset_id) {
-            return Some(Self::asset_name_and_ip(node).0);
+            return Some(node);
         }
         node.children
             .iter()
-            .find_map(|child| Self::find_asset_by_id(child, asset_id))
+            .find_map(|child| Self::find_asset_node_by_id(child, asset_id))
+    }
+
+    /// 按节点 ID 或 meta.data.id 查找资产名称,兼容搜索结果与树节点。
+    fn find_asset_by_id(node: &jms::JmsAssetTreeNode, asset_id: &str) -> Option<String> {
+        Self::find_asset_node_by_id(node, asset_id).map(|node| Self::asset_name_and_ip(node).0)
     }
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_query.clear();
@@ -947,6 +962,7 @@ mod tests {
                         id: asset_id.to_string(),
                         key: String::new(),
                         value: String::new(),
+                        address: String::new(),
                     },
                     node_type: "asset".to_string(),
                 }),

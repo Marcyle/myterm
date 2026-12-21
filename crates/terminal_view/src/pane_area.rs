@@ -268,6 +268,11 @@ impl TerminalPaneArea {
             self.inflight_splits = self.inflight_splits.saturating_sub(1);
             return false;
         };
+        if new_terminal.read(cx).pane_index().is_none() {
+            let index = self.next_pane_index;
+            self.next_pane_index += 1;
+            new_terminal.update(cx, |view, _cx| view.set_pane_index(index));
+        }
         let panel: Arc<dyn PanelView> = Arc::new(new_terminal.clone());
         let inserted = tab_panel.update(cx, |tab_panel, cx| {
             tab_panel.add_panel_at(panel, placement, None, window, cx)
@@ -556,7 +561,11 @@ impl TerminalPaneArea {
             let _ = terminal.update(cx, |view, cx| view.shutdown_terminal(cx));
         }
 
-        for terminal in restored_terminals {
+        for (index, terminal) in restored_terminals.into_iter().enumerate() {
+            // 恢复的布局未持久化分屏序号，按位置补齐，确保各分屏标题 `#N` 不重复。
+            if index > 0 && terminal.read(cx).pane_index().is_none() {
+                terminal.update(cx, |view, _cx| view.set_pane_index(index));
+            }
             self.subscribe_new_terminal(&terminal, window, cx);
         }
         self.active_terminal = active_terminal
@@ -655,6 +664,11 @@ impl TabContent for TerminalPaneArea {
         self.active_terminal_view(cx)
             .map(|view| view.read(cx).title(cx))
             .unwrap_or_else(|| "Terminal".into())
+    }
+
+    fn tooltip(&self, cx: &App) -> Option<SharedString> {
+        self.active_terminal_view(cx)
+            .map(|view| view.read(cx).tab_tooltip(cx))
     }
 
     fn icon(&self, cx: &App) -> Option<Icon> {

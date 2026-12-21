@@ -205,6 +205,8 @@ pub struct KokoConnectParams {
     pub account_name: Option<String>,
     /// 账号 ID（UUID，用于创建连接 token）
     pub account_id: Option<String>,
+    /// 资产连接地址（IP/域名/主机名，用于分屏标题栏展示连接账号@连接地址）
+    pub asset_address: Option<String>,
     /// Koko 临时连接票据（JumpServer v5 使用）
     pub ticket: Option<String>,
 }

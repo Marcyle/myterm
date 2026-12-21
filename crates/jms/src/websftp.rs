@@ -676,6 +676,7 @@ mod tests {
             },
             account_name: None,
             account_id: None,
+            asset_address: None,
             ticket: None,
         };
 

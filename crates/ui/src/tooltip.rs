@@ -92,6 +92,7 @@ impl Render for Tooltip {
                 .font_family(cx.theme().font_family.clone())
                 .m_3()
                 .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
                 .border_1()
                 .border_color(cx.theme().border)
                 .shadow_md()

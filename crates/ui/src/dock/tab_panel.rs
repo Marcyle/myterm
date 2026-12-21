@@ -635,15 +635,24 @@ impl TabPanel {
 
             let title_style = panel.title_style(cx);
 
-            let border_color = cx.theme().border;
+            // 整个标签页只有一个分屏时，外层窗口标签页已经展示了相同的图标、标题与关闭按钮，
+            // 此时隐藏内层单分屏标题栏，避免上下重复展示并留出更多终端空间；
+            // 多分屏（或分屏缩放）时仍保留各分屏标题栏，便于区分、拖拽、缩放与关闭。
+            if self.is_last_panel(cx) && !has_extend_dock_button && right_dock_button.is_none() {
+                return div().into_any_element();
+            }
+
+            let border_color = cx.theme().border.opacity(0.35);
 
             return h_flex()
                 .justify_between()
+                .items_center()
                 .line_height(rems(1.0))
                 .h(px(24.))
                 .py_1()
                 .pl_2()
                 .pr_1()
+                .bg(cx.theme().tab_bar)
                 .border_b_1()
                 .border_color(border_color)
                 .when(left_dock_button.is_some(), |this| this.pl_1())
@@ -670,6 +679,7 @@ impl TabPanel {
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .child(panel.title(window, cx))
                         .when(state.draggable, |this| {
                             this.on_drag(

@@ -1,5 +1,7 @@
 //! JMS 数据模型
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 /// 图片验证码信息
@@ -54,6 +56,40 @@ pub struct JmsNodeData {
     pub key: String,
     #[serde(default)]
     pub value: String,
+    /// 资产连接地址（部分 JumpServer 版本在 meta.data 中返回）
+    #[serde(default)]
+    pub address: String,
+}
+
+impl JmsAssetNode {
+    /// 资产连接地址（IP / 域名 / 主机名）。
+    ///
+    /// 优先取 `meta.data.address`；否则按 JumpServer 资产树的约定取 `title`
+    /// （部分版本会把 IP 放在 `name`、显示名放在 `title`，此时取 `name`），
+    /// 最后回退到非空的 `name`。
+    pub fn address(&self) -> Option<String> {
+        let name = self.name.trim();
+        let title = self.title.trim();
+        if let Some(address) = self
+            .meta
+            .as_ref()
+            .map(|meta| meta.data.address.trim())
+            .filter(|address| !address.is_empty())
+        {
+            return Some(address.to_string());
+        }
+        if !name.is_empty()
+            && name.parse::<IpAddr>().is_ok()
+            && !title.is_empty()
+            && title != name
+        {
+            return Some(name.to_string());
+        }
+        if !title.is_empty() {
+            return Some(title.to_string());
+        }
+        (!name.is_empty()).then(|| name.to_string())
+    }
 }
 
 /// JMS 资产树节点（层次结构，支持懒加载）
@@ -439,6 +475,7 @@ mod tests {
                     id: id.to_string(),
                     key: id.to_string(),
                     value: name.to_string(),
+                    address: String::new(),
                 },
                 node_type: if is_asset { "asset" } else { "node" }.to_string(),
             }),
@@ -493,5 +530,30 @@ mod tests {
         // 资产
         assert_eq!(children[1].node.id, "asset-2");
         assert!(children[1].is_asset());
+    }
+
+    #[test]
+    fn asset_node_address_resolves_ip_and_hostname() {
+        let mut node = make_node("asset-1", "hwy_k8snode_192.168.197.247", "", true);
+        node.title = "192.168.197.247".to_string();
+        assert_eq!(node.address().as_deref(), Some("192.168.197.247"));
+
+        // 部分版本把 IP 放在 name、显示名放在 title
+        node.name = "192.168.197.247".to_string();
+        node.title = "hwy_k8snode_192.168.197.247".to_string();
+        assert_eq!(node.address().as_deref(), Some("192.168.197.247"));
+
+        // meta.data.address 优先
+        node.meta.as_mut().unwrap().data.address = "10.0.0.9".to_string();
+        assert_eq!(node.address().as_deref(), Some("10.0.0.9"));
+        node.meta.as_mut().unwrap().data.address.clear();
+
+        // 无独立地址字段时回退到 title / name
+        node.name = "4楼测试机".to_string();
+        node.title = "test-host.local".to_string();
+        assert_eq!(node.address().as_deref(), Some("test-host.local"));
+
+        node.title.clear();
+        assert_eq!(node.address().as_deref(), Some("4楼测试机"));
     }
 }
