@@ -5917,7 +5917,7 @@ impl TabContent for TerminalView {
         // 外层 tab 的序号后缀仅用于区分多个同类 tab;分屏不再附加 (TabN) 后缀,
         // 标题栏的 agent 图标与标题文本已足够辨识。
         if let Some(index) = self.tab_index {
-            SharedString::from(format!("{}({})", base_title, index))
+            SharedString::from(format!("{}-{}", base_title, index))
         } else {
             SharedString::from(base_title)
         }

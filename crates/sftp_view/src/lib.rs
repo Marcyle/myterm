@@ -4773,7 +4773,7 @@ impl TabContent for SftpView {
     fn title(&self, _cx: &App) -> SharedString {
         // 如果有序号，添加到标题后
         if let Some(index) = self.tab_index {
-            format!("{}({})", self.connection_name, index).into()
+            format!("{}-{}", self.connection_name, index).into()
         } else {
             self.connection_name.clone().into()
         }

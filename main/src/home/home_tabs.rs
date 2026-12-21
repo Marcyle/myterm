@@ -54,7 +54,7 @@ impl HomePage {
             .filter(|t| t.id().starts_with(&prefix))
             .count();
         let tab_index = if existing_count > 0 {
-            Some(existing_count + 1)
+            Some(existing_count)
         } else {
             None
         };
@@ -124,7 +124,7 @@ impl HomePage {
             .filter(|t| t.id().starts_with("jms-koko-"))
             .count();
         let tab_index = if existing_count > 0 {
-            Some(existing_count + 1)
+            Some(existing_count)
         } else {
             None
         };
@@ -415,7 +415,7 @@ impl HomePage {
             .filter(|t| t.id().starts_with("jms-koko-"))
             .count();
         let tab_index = if existing_count > 0 {
-            Some(existing_count + 1)
+            Some(existing_count)
         } else {
             None
         };
@@ -462,7 +462,7 @@ impl HomePage {
             .filter(|t| t.id().starts_with(&prefix))
             .count();
         let tab_index = if existing_count > 0 {
-            Some(existing_count + 1)
+            Some(existing_count)
         } else {
             None
         };
@@ -715,7 +715,7 @@ impl HomePage {
             .filter(|t| t.id().starts_with("terminal-") || t.id().starts_with("local-terminal-"))
             .count();
         let tab_index = if existing_count > 0 {
-            Some(existing_count + 1)
+            Some(existing_count)
         } else {
             None
         };

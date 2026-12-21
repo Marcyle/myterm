@@ -13,3 +13,25 @@ Common:
     en: "Search..."
     zh-CN: "搜索..."
     zh-HK: "搜尋..."
+
+Tab:
+  duplicate:
+    en: "Duplicate"
+    zh-CN: "复制"
+    zh-HK: "複製"
+  reconnect:
+    en: "Reconnect"
+    zh-CN: "重连"
+    zh-HK: "重新連線"
+  close:
+    en: "Close"
+    zh-CN: "关闭"
+    zh-HK: "關閉"
+  close_all:
+    en: "Close All"
+    zh-CN: "关闭所有"
+    zh-HK: "關閉所有"
+  close_others:
+    en: "Close Others"
+    zh-CN: "关闭其他"
+    zh-HK: "關閉其他"

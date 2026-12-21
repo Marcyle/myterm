@@ -14,6 +14,7 @@ use gpui_component::{
     ActiveTheme, Icon, IconName, IndexPath, InteractiveElementExt as _, Selectable, Sizable, Size,
     h_flex, v_flex,
 };
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1946,7 +1947,7 @@ impl TabContainer {
                                     .map(|tab| tab.content().closeable(cx))
                                     .unwrap_or(false);
 
-                                menu.item(PopupMenuItem::new("Duplicate Tab").on_click(
+                                menu.item(PopupMenuItem::new(t!("Tab.duplicate")).on_click(
                                     window.listener_for(
                                         &view_for_menu,
                                         move |_this, _, _window, cx| {
@@ -1956,7 +1957,7 @@ impl TabContainer {
                                         },
                                     ),
                                 ))
-                                .item(PopupMenuItem::new("Reconnect").on_click(
+                                .item(PopupMenuItem::new(t!("Tab.reconnect")).on_click(
                                     window.listener_for(
                                         &view_for_menu,
                                         move |_this, _, _window, cx| {
@@ -1967,7 +1968,7 @@ impl TabContainer {
                                     ),
                                 ))
                                 .separator()
-                                .item(PopupMenuItem::new("Close").disabled(!closeable).on_click(
+                                .item(PopupMenuItem::new(t!("Tab.close")).disabled(!closeable).on_click(
                                     window.listener_for(
                                         &view_for_menu,
                                         move |this, _, window, cx| {
@@ -1975,7 +1976,7 @@ impl TabContainer {
                                         },
                                     ),
                                 ))
-                                .item(PopupMenuItem::new("Close All").on_click(
+                                .item(PopupMenuItem::new(t!("Tab.close_all")).on_click(
                                     window.listener_for(
                                         &view_for_menu,
                                         move |this, _, window, cx| {
@@ -1984,7 +1985,7 @@ impl TabContainer {
                                     ),
                                 ))
                                 .item(
-                                    PopupMenuItem::new("Close Others")
+                                    PopupMenuItem::new(t!("Tab.close_others"))
                                         .disabled(tab_count <= 1)
                                         .on_click(window.listener_for(
                                             &view_for_menu,
