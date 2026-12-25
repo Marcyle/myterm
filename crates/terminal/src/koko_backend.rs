@@ -9,7 +9,7 @@ use std::time::Duration;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-use tokio::sync::mpsc::{Sender, UnboundedSender, channel as mpsc_channel, unbounded_channel};
+use tokio::sync::mpsc::{Sender, UnboundedSender, unbounded_channel};
 use tokio::time::interval;
 
 use jms::{KokoChannel, KokoConnectParams, KokoEvent};
@@ -67,7 +67,7 @@ impl KokoHandshakeState {
 
 /// Koko WebSocket 终端后端
 pub struct KokoBackend {
-    command_tx: Sender<KokoCommand>,
+    command_tx: UnboundedSender<KokoCommand>,
 }
 
 impl KokoBackend {
@@ -92,9 +92,10 @@ impl KokoBackend {
         // receives its real bounds before CONNECT arrives.
         let mut handshake = KokoHandshakeState::new(init_cols, init_rows);
 
-        // Bound UI -> websocket commands so repeated resize/input events cannot
-        // grow an unbounded queue while the connection is stalled.
-        let (command_tx, mut command_rx) = mpsc_channel::<KokoCommand>(256);
+        // WS 上行阻塞（网络抖动/服务端卡顿）时也不能丢弃用户输入：
+        // 与 SshBackend 保持一致使用无界队列，由消费任务在连接恢复后顺序补发。
+        // 半死不活的连接交由心跳/断链逻辑处理，而不是静默丢按键。
+        let (command_tx, mut command_rx) = unbounded_channel::<KokoCommand>();
 
         // 创建回写通道,使终端响应(如 DA 查询)能通过 WS 写回
         let (pty_write_tx, mut pty_write_rx) = unbounded_channel::<Vec<u8>>();
@@ -104,7 +105,16 @@ impl KokoBackend {
         let zmodem = {
             let command_tx = command_tx.clone();
             let write_fn: ZmodemWriteFn = Arc::new(move |data: &[u8]| {
-                let _ = command_tx.try_send(KokoCommand::WriteBinary(data.to_vec()));
+                if command_tx
+                    .send(KokoCommand::WriteBinary(data.to_vec()))
+                    .is_err()
+                {
+                    tracing::warn!(
+                        target: "terminal.zmodem",
+                        bytes = data.len(),
+                        "Koko 后端已关闭，ZMODEM 上行数据无法发送"
+                    );
+                }
             });
             let emit_fn: ZmodemEventFn = {
                 let event_tx = event_tx.clone();
@@ -262,19 +272,19 @@ impl KokoBackend {
 
 impl TerminalBackend for KokoBackend {
     fn write(&self, data: Vec<u8>) {
-        if self.command_tx.try_send(KokoCommand::Write(data)).is_err() {
-            tracing::warn!(target: "terminal_residue", "Koko command queue full; dropping input");
+        if self.command_tx.send(KokoCommand::Write(data)).is_err() {
+            tracing::debug!(target: "terminal_residue", "Koko backend closed; dropping input");
         }
     }
 
     fn resize(&self, size: TerminalSize) {
-        if self.command_tx.try_send(KokoCommand::Resize(size)).is_err() {
-            tracing::debug!(target: "terminal_residue", "Koko command queue full; dropping resize");
+        if self.command_tx.send(KokoCommand::Resize(size)).is_err() {
+            tracing::debug!(target: "terminal_residue", "Koko backend closed; dropping resize");
         }
     }
 
     fn shutdown(&self) {
-        let _ = self.command_tx.try_send(KokoCommand::Shutdown);
+        let _ = self.command_tx.send(KokoCommand::Shutdown);
     }
 }
 impl Drop for KokoBackend {

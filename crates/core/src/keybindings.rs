@@ -61,6 +61,43 @@ pub fn keystroke_matches_shortcuts(keystroke: &Keystroke, shortcuts: &[String]) 
         .is_some_and(|spec| shortcuts.iter().any(|shortcut| shortcut == &spec))
 }
 
+/// 判断按键是否命中某个 action 当前生效的快捷键。
+///
+/// 与 `keystroke_matches_shortcuts(keystroke, &shortcuts_for(cx, id, defaults))` 语义一致，
+/// 但默认路径（无自定义覆盖）不再为每次按键分配 `Vec<String>` 和逐条字符串拷贝，
+/// 也避免在每次按键时重复解析/校验快捷键字符串。
+pub fn keystroke_matches_action(
+    cx: &App,
+    keystroke: &Keystroke,
+    action_id: &str,
+    defaults: &[&str],
+) -> bool {
+    let overrides = cx
+        .try_global::<AppSettings>()
+        .map(|settings| &settings.custom_keybindings);
+    keystroke_matches_action_in(overrides, keystroke, action_id, defaults)
+}
+
+fn keystroke_matches_action_in(
+    overrides: Option<&KeyBindingOverrides>,
+    keystroke: &Keystroke,
+    action_id: &str,
+    defaults: &[&str],
+) -> bool {
+    let Some(spec) = shortcut_spec_from_keystroke(keystroke) else {
+        return false;
+    };
+    match overrides.and_then(|overrides| overrides.get(action_id)) {
+        // 与 resolve_shortcuts 一致：空列表或存在非法项时回退默认值。
+        Some(shortcuts)
+            if !shortcuts.is_empty() && shortcuts.iter().all(|s| is_valid_shortcut(s)) =>
+        {
+            shortcuts.iter().any(|shortcut| shortcut == &spec)
+        }
+        _ => defaults.iter().any(|shortcut| shortcut == &spec),
+    }
+}
+
 pub fn rebind_keybindings<A>(
     cx: &App,
     action_id: &str,
@@ -263,5 +300,57 @@ mod tests {
 
         assert!(!keystroke_matches_shortcuts(&old, &shortcuts));
         assert!(keystroke_matches_shortcuts(&new, &shortcuts));
+    }
+
+    #[test]
+    fn keystroke_matches_action_respects_overrides_and_defaults() {
+        use super::keystroke_matches_action_in;
+
+        let paste = Keystroke::parse("ctrl-shift-v").unwrap();
+        let other = Keystroke::parse("ctrl-a").unwrap();
+        let defaults: &[&str] = &["ctrl-shift-v"];
+
+        assert!(keystroke_matches_action_in(
+            None,
+            &paste,
+            "terminal.paste",
+            defaults
+        ));
+        assert!(!keystroke_matches_action_in(
+            None,
+            &other,
+            "terminal.paste",
+            defaults
+        ));
+
+        let overrides = HashMap::from([(
+            "terminal.paste".to_string(),
+            vec!["ctrl-shift-p".to_string()],
+        )]);
+        assert!(!keystroke_matches_action_in(
+            Some(&overrides),
+            &paste,
+            "terminal.paste",
+            defaults
+        ));
+        assert!(keystroke_matches_action_in(
+            Some(&overrides),
+            &Keystroke::parse("ctrl-shift-p").unwrap(),
+            "terminal.paste",
+            defaults
+        ));
+
+        // 非法覆盖项回退默认值，与 resolve_shortcuts 保持一致。
+        let invalid = HashMap::from([(
+            "terminal.paste".to_string(),
+            vec!["cmd-not-a-real-key".to_string()],
+        )]);
+        assert!(!super::is_valid_shortcut("cmd-not-a-real-key"));
+        assert!(keystroke_matches_action_in(
+            Some(&invalid),
+            &paste,
+            "terminal.paste",
+            defaults
+        ));
     }
 }

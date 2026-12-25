@@ -26,7 +26,7 @@ impl gpui_component::IconNamed for AgentIcon {
 use lru::LruCache;
 use one_core::gpui_tokio::Tokio;
 use one_core::keybindings::{
-    action_id, keystroke_matches_shortcuts, rebind_keybindings, shortcuts_for,
+    action_id, keystroke_matches_action, rebind_keybindings, shortcuts_for,
 };
 use one_core::settings::AppSettings;
 use std::borrow::Cow;
@@ -1002,7 +1002,7 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             (TERMINAL_SEND_TAB, SendTab, &["tab"]),
             (TERMINAL_SEND_SHIFT_TAB, SendShiftTab, &["shift-tab"]),
             (TERMINAL_COPY, Copy, &[TERMINAL_COPY_SHORTCUT]),
-            (TERMINAL_PASTE, Paste, &terminal_paste_defaults()),
+            (TERMINAL_PASTE, Paste, terminal_paste_defaults()),
             (
                 TERMINAL_SELECT_ALL,
                 SelectAll,
@@ -1061,7 +1061,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
             (TERMINAL_SEND_TAB, SendTab, &["tab"]),
             (TERMINAL_SEND_SHIFT_TAB, SendShiftTab, &["shift-tab"]),
             (TERMINAL_COPY, Copy, &[TERMINAL_COPY_SHORTCUT]),
-            (TERMINAL_PASTE, Paste, &terminal_paste_defaults()),
+            (TERMINAL_PASTE, Paste, terminal_paste_defaults()),
             (
                 TERMINAL_SELECT_ALL,
                 SelectAll,
@@ -1112,11 +1112,11 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     )
 }
 
-fn terminal_paste_defaults() -> Vec<&'static str> {
+fn terminal_paste_defaults() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
-        vec![TERMINAL_PASTE_SHORTCUT]
+        &[TERMINAL_PASTE_SHORTCUT]
     } else {
-        vec![TERMINAL_PASTE_SHORTCUT, "shift-insert"]
+        &[TERMINAL_PASTE_SHORTCUT, "shift-insert"]
     }
 }
 
@@ -1241,6 +1241,9 @@ pub struct TerminalView {
 
     // ====== 历史提示与自动补全 ======
     history_prompt: HistoryPromptState,
+    /// 上次计算历史建议时的终端历史 revision。
+    /// Wakeup 仅在 revision 变化时才重新刷新建议，避免每次输出唤醒都全量重算。
+    history_prompt_revision: Option<u64>,
     /// 是否已检测到过 OSC 133 shell integration 事件
     shell_integration_detected: bool,
     /// shell prompt 当前是否处于可输入阶段，由 OSC 133 生命周期维护。
@@ -1327,6 +1330,9 @@ pub struct TerminalView {
     // ====== 滚动条 ======
     scrollbar_metrics: Rc<RefCell<TerminalScrollbarMetrics>>,
     scrollbar_handle: TerminalScrollbarHandle,
+    /// 缓存的显示偏移（镜像 `grid().display_offset()`）：输入时判断是否需要回到底部，
+    /// 避免每次按键写入都去争抢 FairMutex。由渲染快照与滚动处理同步更新。
+    cached_display_offset: usize,
 
     // ====== JMS 连接上下文 ======
     /// JMS 资产树侧栏上下文(若为 JMS 终端),用于侧栏点资产开新 tab 时随事件传递
@@ -1802,6 +1808,7 @@ impl TerminalView {
             zmodem_transfer: None,
             ime_state: None,
             history_prompt: HistoryPromptState::default(),
+            history_prompt_revision: None,
             shell_prompt_input_active: false,
             local_command_running: false,
             command_queue: VecDeque::new(),
@@ -1831,6 +1838,7 @@ impl TerminalView {
             view_bounds: Bounds::default(),
             scrollbar_metrics,
             scrollbar_handle,
+            cached_display_offset: 0,
             jms_context: jms_context_for_view,
             koko_params: None,
             jms_reconnect_in_flight: false,
@@ -2021,6 +2029,9 @@ impl TerminalView {
     }
 
     fn log_history_prompt_state(&self, reason: &str, detail: &str, cx: &App) {
+        if !tracing::enabled!(target: "terminal.history_prompt", tracing::Level::DEBUG) {
+            return;
+        }
         let selected_match = self.history_prompt.selected_match().map(str::to_string);
         tracing::debug!(
             target: "terminal.history_prompt",
@@ -2058,6 +2069,7 @@ impl TerminalView {
         }
 
         let terminal = self.terminal.read(cx);
+        let revision = terminal.history_revision();
         let matches = match self.history_prompt.mode() {
             HistoryPromptMode::InlineSuggest => terminal
                 .history_suggestions(self.history_prompt.query_input(), HISTORY_SUGGESTION_LIMIT),
@@ -2068,6 +2080,7 @@ impl TerminalView {
         };
         let first_match = matches.first().cloned().unwrap_or_default();
         self.history_prompt.set_matches(matches);
+        self.history_prompt_revision = Some(revision);
         tracing::debug!(
             target: "terminal.history_prompt",
             reason = "refresh_matches",
@@ -2209,8 +2222,10 @@ impl TerminalView {
         }
         self.history_prompt.append_text(text);
         self.history_prompt.show_dropdown();
-        let detail = format!("text={text:?}");
-        self.log_history_prompt_state("inline_input", &detail, cx);
+        if tracing::enabled!(target: "terminal.history_prompt", tracing::Level::DEBUG) {
+            let detail = format!("text={text:?}");
+            self.log_history_prompt_state("inline_input", &detail, cx);
+        }
         self.schedule_debounced_refresh(cx);
     }
 
@@ -2638,7 +2653,10 @@ impl TerminalView {
             TerminalModelEvent::Wakeup => {
                 self.sync_ssh_mfa_inputs(window, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
-                if self.history_prompt.is_active() {
+                if self.history_prompt.is_active()
+                    && self.history_prompt_revision
+                        != Some(self.terminal.read(cx).history_revision())
+                {
                     self.refresh_history_prompt_matches(cx);
                 }
                 // 输出静默计时只顺延仍允许静默推进的队列；Batch 的精确完成
@@ -3573,10 +3591,10 @@ impl TerminalView {
     }
 
     fn write_to_pty(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
-        // 用户输入时自动滚动到底部
-        let display_offset = self.terminal.read(cx).term().lock().grid().display_offset();
+        // 用户输入时自动滚动到底部。
+        // 使用缓存的显示偏移，避免每次按键都去抢 FairMutex（重输出期间 UI 线程会被阻塞）。
         if should_scroll_to_bottom_on_user_input(
-            display_offset,
+            self.cached_display_offset,
             &self.scrollbar_handle.future_display_offset,
         ) {
             self.terminal.update(cx, |terminal, _| {
@@ -3585,6 +3603,7 @@ impl TerminalView {
                     .lock()
                     .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
             });
+            self.cached_display_offset = 0;
         }
         self.terminal.read(cx).write(&data);
     }
@@ -3637,17 +3656,21 @@ impl TerminalView {
             self.blink_manager.update(cx, BlinkCursor::pause);
         }
 
-        if keystroke_matches_shortcuts(
+        if keystroke_matches_action(
+            cx,
             &event.keystroke,
-            &shortcuts_for(cx, action_id::TERMINAL_PASTE, &terminal_paste_defaults()),
+            action_id::TERMINAL_PASTE,
+            terminal_paste_defaults(),
         ) {
             self.paste(&Paste, _window, cx);
             return;
         }
 
-        if keystroke_matches_shortcuts(
+        if keystroke_matches_action(
+            cx,
             &event.keystroke,
-            &shortcuts_for(cx, action_id::TERMINAL_COPY, &[TERMINAL_COPY_SHORTCUT]),
+            action_id::TERMINAL_COPY,
+            &[TERMINAL_COPY_SHORTCUT],
         ) {
             self.copy(&Copy, _window, cx);
             return;
@@ -4887,11 +4910,13 @@ impl TerminalView {
             .into_element();
         }
 
-        // Prepare addons before rendering
+        // Prepare addons before rendering, then update the render cache,
+        // sharing a single FairMutex guard for both passes.
         {
             let is_local =
                 self.terminal.read(cx).connection_kind() == TerminalConnectionKind::Local;
-            let term = self.terminal.read(cx).term().lock();
+            let term_entity = self.terminal.read(cx).term().clone();
+            let mut term = term_entity.lock();
             let display_offset = term.grid().display_offset();
             let visible_lines = 0..term.screen_lines();
             let context = TerminalAddonFrameContext {
@@ -4902,13 +4927,8 @@ impl TerminalView {
                 base_dir: self.local_working_dir.as_deref(),
             };
             self.addon_manager.dispatch_frame(&context);
-        }
 
-        // Update render cache with decorations from all addons
-        {
-            let term = self.terminal.read(cx).term().clone();
-            let mut term = term.lock();
-
+            // Update render cache with decorations from all addons
             self.render_cache
                 .update(&mut term, &self.addon_manager, &self.current_theme);
         }
@@ -5313,10 +5333,12 @@ impl TerminalView {
                     let delta = cursor_line - screen_lines + 1 + display_offset as i32;
                     term.scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
                 }
+                self.cached_display_offset = term.grid().display_offset();
             } else {
                 // 沿用终端 display scroll 的符号语义，直接传入离散后的行数
-                term.lock()
-                    .scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+                let mut term = term.lock();
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+                self.cached_display_offset = term.grid().display_offset();
             }
             cx.notify();
         }
@@ -5428,6 +5450,7 @@ impl TerminalView {
         self.terminal.update(cx, |terminal, _| {
             terminal.scroll(delta);
         });
+        self.cached_display_offset = self.terminal.read(cx).ui_snapshot().display_offset;
         // 滚动后按新视口把选区扩展到指针位置；pixel_to_point 会把
         // 超出可视区的坐标钳制到边缘行，update_selection 内部再换算 display_offset
         let point = self.pixel_to_point(position, bounds, cx);
@@ -6160,6 +6183,12 @@ impl Render for TerminalView {
             });
         }
 
+        // 一帧只取一次终端快照（单次加锁），替代原先分散的 4 次加锁。
+        let ui = self.terminal.read(cx).ui_snapshot();
+        self.cached_display_offset = ui.display_offset;
+        let terminal_mode = ui.mode;
+        let history_size = ui.history_size;
+
         let connection_state = self.terminal.read(cx).connection_state().clone();
         let can_reconnect = self.terminal.read(cx).can_reconnect()
             || (self.terminal.read(cx).connection_kind() == TerminalConnectionKind::JmsKoko
@@ -6169,14 +6198,10 @@ impl Render for TerminalView {
                     .as_ref()
                     .is_some_and(|params| params.asset_id.is_some()));
         let bg_color = self.current_theme.background;
-        let has_selection = self.terminal.read(cx).term().lock().selection.is_some();
-        let selection_text = self.terminal.read(cx).selection_text();
         let sidebar_visible = self.sidebar.read(cx).is_visible();
         let sidebar_collapsed = self.sidebar.read(cx).is_collapsed();
         let sidebar_panel_size = self.sidebar_panel_size;
         let view = cx.entity().clone();
-        let terminal_mode = self.terminal.read(cx).mode();
-        let history_size = self.terminal.read(cx).term().lock().history_size();
         let show_scrollbar = !terminal_mode.contains(TermMode::ALT_SCREEN) && history_size > 0;
         let rss_bytes = if tracing::enabled!(target: "terminal_residue", tracing::Level::TRACE) {
             current_rss_bytes()
@@ -6313,10 +6338,23 @@ impl Render for TerminalView {
                                 this.child(overlay)
                             })
                             .context_menu(move |menu, window, cx| {
+                                // 选区文本只在真正打开右键菜单时按需复制，
+                                // 不在每帧渲染时调用 selection_to_string()。
+                                let (has_selection, selection_text) =
+                                    view.read_with(cx, |view, cx| {
+                                        let has_selection =
+                                            view.terminal.read(cx).ui_snapshot().has_selection;
+                                        let text = if has_selection {
+                                            view.terminal.read(cx).selection_text()
+                                        } else {
+                                            None
+                                        };
+                                        (has_selection, text)
+                                    });
                                 Self::build_context_menu(
                                     menu,
                                     has_selection,
-                                    selection_text.clone(),
+                                    selection_text,
                                     &view,
                                     &sidebar,
                                     window,

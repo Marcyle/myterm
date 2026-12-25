@@ -313,29 +313,33 @@ pub struct LocalPtyBackend {
     _hold_flusher: JoinHandle<()>,
 }
 
-/// 周期性把「超时仍未配对的 ZMODEM 半截帧头」送进终端 parser。
+/// 把「超时仍未配对的 ZMODEM 半截帧头」送进终端 parser。
 ///
 /// 交互输入里的 `*` 和帧头前缀 `**` 长得一样，ZMODEM 扫描器必须扣住才能在分片时正确识别
-/// 帧头；但扣住的内容需要一个定时器放行，否则会拖到下一批输出才显示。
+/// 帧头；但扣住的内容需要超时放行，否则会拖到下一批输出才显示。等待由
+/// [`crate::zmodem::ZmodemHold::wait_take_stale`] 的事件通知驱动，不再固定 20ms 轮询。
 fn spawn_hold_flusher(
     hold: crate::zmodem::ZmodemHold,
     term: Arc<FairMutex<Term<GpuiEventProxy>>>,
     event_proxy: GpuiEventProxy,
     stop: std::sync::Weak<AtomicBool>,
 ) -> JoinHandle<()> {
+    const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
     thread::Builder::new()
         .name("zmodem-hold-flusher".to_string())
         .spawn(move || {
             let mut processor: Processor<StdSyncHandler> = Processor::new();
             loop {
-                thread::sleep(Duration::from_millis(20));
                 // 后端已释放或已 shutdown：退出，避免空转持有 Term。
                 let Some(stop) = stop.upgrade() else { break };
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 drop(stop);
-                let Some(bytes) = hold.take_stale(crate::zmodem::PARTIAL_HOLD_TIMEOUT) else {
+                let Some(bytes) = hold.wait_take_stale(
+                    crate::zmodem::PARTIAL_HOLD_TIMEOUT,
+                    STOP_CHECK_INTERVAL,
+                ) else {
                     continue;
                 };
                 tracing::debug!(

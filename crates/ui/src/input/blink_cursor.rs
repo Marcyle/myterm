@@ -76,9 +76,14 @@ impl BlinkCursor {
 
     /// Pause the blinking, and delay 500ms to resume the blinking.
     pub fn pause(&mut self, cx: &mut Context<Self>) {
+        // 连续输入时每次按键都会调用 pause：光标已经可见且处于暂停态时
+        // 无需再触发一次重绘，只重置恢复计时。
+        let needs_notify = !(self.paused && self.visible);
         self.paused = true;
         self.visible = true;
-        cx.notify();
+        if needs_notify {
+            cx.notify();
+        }
 
         // delay 500ms to start the blinking
         let epoch = self.next_epoch();
@@ -87,6 +92,11 @@ impl BlinkCursor {
 
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| {
+                    // 已被后续按键刷新过计时，本次唤醒直接作废，
+                    // 避免旧任务提前清除 paused 状态。
+                    if epoch != this.epoch {
+                        return;
+                    }
                     this.paused = false;
                     this.blink(epoch, cx);
                 });

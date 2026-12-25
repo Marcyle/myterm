@@ -22,7 +22,7 @@ use terminal::pty_backend::GpuiEventProxy;
 // ============================================================================
 
 /// Cell decoration type - defines how to decorate terminal cells
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CellDecoration {
     /// Background color decoration
     Background {
@@ -60,7 +60,7 @@ impl CellDecoration {
 }
 
 /// Decoration span - defines where a decoration applies
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecorationSpan {
     pub line: usize,             // Screen line number
     pub col_range: Range<usize>, // Column range

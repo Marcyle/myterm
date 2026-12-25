@@ -21,6 +21,7 @@ use gpui::*;
 use one_core::gpui_tokio::Tokio;
 use one_core::settings::AppSettings;
 use one_core::storage::models::{ActiveConnections, SshAuthMethod, StoredConnection};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
@@ -40,9 +41,8 @@ use std::path::Path;
 
 use crate::agent::{self, AgentKind};
 use crate::history::{
-    HistoryEntry, PERSISTED_HISTORY_LIMIT, SESSION_HISTORY_LIMIT, ShellHistoryFormat,
-    collect_history_search_results, collect_history_suggestions_with_cwd, parse_shell_history,
-    push_rich_history_entry,
+    HistoryEntry, HistoryIndex, PERSISTED_HISTORY_LIMIT, SESSION_HISTORY_LIMIT, ShellHistoryFormat,
+    parse_shell_history, push_rich_history_entry,
 };
 use crate::pty_backend::{GpuiEventProxy, LocalPtyBackend};
 #[cfg(not(target_os = "windows"))]
@@ -736,6 +736,12 @@ pub struct Terminal {
     /// 从 shell 历史文件加载的持久化历史
     /// 本终端的 shell 历史持久化副本（跨终端共享，避免每个终端克隆一份）
     persisted_history: Arc<Vec<String>>,
+    /// 历史 revision：session_history / persisted_history 每次变化都递增，
+    /// 供视图层判断是否需要重新计算历史建议。
+    history_revision: u64,
+    /// 历史建议索引缓存：以 (history_revision, current_working_dir) 为失效键，
+    /// 历史不变时按键查询只做线性扫描，不再重复克隆/小写化全部历史。
+    history_index: RefCell<HistoryIndexCache>,
     /// 当前连接尝试代次，用于忽略过期的异步回调
     connection_generation: u64,
     /// 取消尚未完成的 Koko 握手任务。
@@ -751,6 +757,22 @@ pub struct Terminal {
 pub struct TerminalScrollProxy {
     term: Arc<FairMutex<Term<GpuiEventProxy>>>,
     event_tx: Option<UnboundedSender<TerminalEvent>>,
+}
+
+/// 渲染帧所需的终端状态快照：一次加锁取齐，避免 UI 线程逐项争抢 FairMutex。
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalUiSnapshot {
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub mode: TermMode,
+    pub has_selection: bool,
+}
+
+/// 历史建议索引缓存：以 (history_revision, current_working_dir) 作为失效键。
+#[derive(Default)]
+struct HistoryIndexCache {
+    key: Option<(u64, Option<String>)>,
+    index: HistoryIndex,
 }
 
 /// Snapshot of terminal scroll state, captured in a single lock acquisition
@@ -846,6 +868,8 @@ impl Terminal {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,
@@ -936,6 +960,8 @@ impl Terminal {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,
@@ -1047,6 +1073,8 @@ impl Terminal {
             init_commands,
             session_history: VecDeque::new(),
             persisted_history: Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Ssh,
@@ -1110,6 +1138,8 @@ impl Terminal {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation,
             koko_connect_cancel: Some(koko_connect_cancel),
             connection_kind: TerminalConnectionKind::JmsKoko,
@@ -1155,6 +1185,8 @@ impl Terminal {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation: 0,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::JmsKoko,
@@ -1637,6 +1669,7 @@ impl Terminal {
         let entry =
             HistoryEntry::new(command.to_string()).with_cwd(self.current_working_dir.clone());
         if push_rich_history_entry(&mut self.session_history, entry, SESSION_HISTORY_LIMIT) {
+            self.history_revision = self.history_revision.wrapping_add(1);
             cx.emit(TerminalModelEvent::Wakeup);
         }
     }
@@ -1658,6 +1691,7 @@ impl Terminal {
     fn set_persisted_history_shared(&mut self, history: Arc<Vec<String>>, cx: &mut Context<Self>) {
         if self.persisted_history.as_ref() != history.as_ref() {
             self.persisted_history = history;
+            self.history_revision = self.history_revision.wrapping_add(1);
             cx.emit(TerminalModelEvent::Wakeup);
         }
     }
@@ -1727,6 +1761,7 @@ impl Terminal {
                 tracing::debug!("命令执行完毕，退出码: {}", exit_code);
                 if let Some(last) = self.session_history.back_mut() {
                     last.exit_code = Some(exit_code);
+                    self.history_revision = self.history_revision.wrapping_add(1);
                 }
                 cx.emit(TerminalModelEvent::CommandFinished { exit_code });
             }
@@ -1784,18 +1819,33 @@ impl Terminal {
         self.current_working_dir.as_deref()
     }
 
+    /// 历史 revision：session / persisted 历史每次变化都会递增。
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
+    }
+
+    /// 用缓存的 [`HistoryIndex`] 查询历史建议；历史与 cwd 都没变时不重建索引。
+    fn with_history_index<R>(&self, f: impl FnOnce(&HistoryIndex) -> R) -> R {
+        let current_cwd = self.current_working_dir.clone();
+        let mut cache = self.history_index.borrow_mut();
+        let key_matches = cache
+            .key
+            .as_ref()
+            .is_some_and(|(revision, cwd)| *revision == self.history_revision && *cwd == current_cwd);
+        if !key_matches {
+            cache.index =
+                HistoryIndex::build(&self.session_history, &self.persisted_history, current_cwd.as_deref());
+            cache.key = Some((self.history_revision, current_cwd));
+        }
+        f(&cache.index)
+    }
+
     pub fn history_suggestions(&self, prefix: &str, limit: usize) -> Vec<String> {
-        collect_history_suggestions_with_cwd(
-            &self.session_history,
-            &self.persisted_history,
-            prefix,
-            limit,
-            self.current_working_dir.as_deref(),
-        )
+        self.with_history_index(|index| index.suggestions(prefix, limit))
     }
 
     pub fn history_search_results(&self, query: &str, limit: usize) -> Vec<String> {
-        collect_history_search_results(&self.session_history, &self.persisted_history, query, limit)
+        self.with_history_index(|index| index.search(query, limit))
     }
 
     pub fn record_command(&mut self, command: &str, cx: &mut Context<Self>) {
@@ -2087,6 +2137,8 @@ impl Terminal {
         self.init_commands.take();
         self.session_history.clear();
         self.persisted_history = Arc::new(Vec::new());
+        self.history_revision = self.history_revision.wrapping_add(1);
+        self.history_index.borrow_mut().key = None;
         self.release_terminal_surface();
     }
 
@@ -2279,6 +2331,18 @@ impl Terminal {
     pub fn mode(&self) -> TermMode {
         *self.term.lock().mode()
     }
+
+    /// 一次加锁读取渲染帧所需状态（显示偏移、历史行数、模式、是否有选区），
+    /// 避免 UI 线程每帧多次争抢 FairMutex。
+    pub fn ui_snapshot(&self) -> TerminalUiSnapshot {
+        let term = self.term.lock();
+        TerminalUiSnapshot {
+            display_offset: term.grid().display_offset(),
+            history_size: term.history_size(),
+            mode: *term.mode(),
+            has_selection: term.selection.is_some(),
+        }
+    }
 }
 
 fn format_connection_error(err: &anyhow::Error) -> String {
@@ -2290,11 +2354,12 @@ impl EventEmitter<TerminalModelEvent> for Terminal {}
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectionState, TERMINAL_SCROLLBACK_LIMIT, Terminal, TerminalConnectionKind,
-        TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder, build_cd_command,
-        build_ssh_base_init_commands, build_ssh_init_commands, clear_screen_remote_redraw_bytes,
-        format_connection_error, keyboard_interactive_answers_for_terminal,
-        resolve_default_windows_shell_from_env, resolve_local_working_dir, shell_escape_arg,
+        ConnectionState, HistoryIndexCache, TERMINAL_SCROLLBACK_LIMIT, Terminal,
+        TerminalConnectionKind, TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder,
+        build_cd_command, build_ssh_base_init_commands, build_ssh_init_commands,
+        clear_screen_remote_redraw_bytes, format_connection_error,
+        keyboard_interactive_answers_for_terminal, resolve_default_windows_shell_from_env,
+        resolve_local_working_dir, shell_escape_arg,
     };
     use crate::TerminalEvent;
     use crate::history::{
@@ -2306,6 +2371,7 @@ mod tests {
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use anyhow::anyhow;
     use ssh::{KeyboardInteractiveRequest, KeyboardInteractiveResponder};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::fs;
     use tokio::sync::mpsc::unbounded_channel;
@@ -2683,6 +2749,8 @@ mod tests {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: std::sync::Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation: 1,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Ssh,
@@ -2734,6 +2802,8 @@ mod tests {
             init_commands: None,
             session_history: VecDeque::new(),
             persisted_history: std::sync::Arc::new(Vec::new()),
+            history_revision: 0,
+            history_index: RefCell::new(HistoryIndexCache::default()),
             connection_generation: 1,
             koko_connect_cancel: None,
             connection_kind: TerminalConnectionKind::Local,

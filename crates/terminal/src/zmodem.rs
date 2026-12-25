@@ -9,7 +9,7 @@
 //!   [`ZmodemScanner`]，每批字节先 `scan` 再交给 alacritty 的 parser；
 //! - 通过 [`ZmodemState`] 向协议线程回写字节（写回 PTY / SSH channel）；
 //! - 帧头前缀可能在一次读取中被截断，因此扫描器会暂缓结尾的 `*` / `**` / `**`+ZDLE；
-//!   这类字节必须由定时器在 [`PARTIAL_HOLD_TIMEOUT`] 后放行（见 [`ZmodemHold`]），
+//!   这类字节必须由超时等待在 [`PARTIAL_HOLD_TIMEOUT`] 后放行（见 [`ZmodemHold`]），
 //!   否则交互输入里的单个 `*` 会一直等到下一个字符才显示；
 //! - 协议线程把进度、完成、失败等事件通过事件回调投递给 UI。
 
@@ -20,7 +20,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -337,7 +337,11 @@ impl fmt::Debug for ZmodemState {
 /// 交互输入（比如单独输入一个 `*`）在数据通路侧看起来和半个 ZMODEM 帧头一模一样
 /// （帧头是 `**` + ZDLE），没有超时兜底就会被无限期扣住，表现为
 /// 「星号要等下一个字符才显示」。
-pub const PARTIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(60);
+///
+/// 真实的 ZMODEM 帧头（`**` ZDLE `B` + 4 位十六进制）总是由对端一次写入、
+/// 在同一批数据里到达（本地管道或单条 SSH 消息），分片只会发生在少数字节之间，
+/// 因此这里只保留很短的等待窗口，避免把用户输入里的 `*` 拖到 60ms 之后才显示。
+pub const PARTIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(12);
 
 #[derive(Default)]
 struct HoldState {
@@ -349,12 +353,23 @@ struct HoldState {
 
 /// 暂缓字节的共享句柄。
 ///
-/// 数据通路（PTY reader / SSH recv / Koko recv）写入，上层定时器
-/// （GPUI 终端 ticker 或后端事件循环）用 [`ZmodemHold::take_stale`] 把超时未配对的
-/// 字节取走并送进终端 parser，避免扣住正常输出。
-#[derive(Clone, Default)]
+/// 数据通路（PTY reader / SSH recv / Koko recv）写入，上层
+/// （PTY 放行线程或 SSH/Koko 事件循环）用 [`ZmodemHold::wait_take_stale`] /
+/// [`ZmodemHold::take_stale`] 把超时未配对的字节取走并送进终端 parser，
+/// 避免扣住正常输出。
+#[derive(Clone)]
 pub struct ZmodemHold {
     inner: Arc<Mutex<HoldState>>,
+    wake: Arc<Condvar>,
+}
+
+impl Default for ZmodemHold {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HoldState::default())),
+            wake: Arc::new(Condvar::new()),
+        }
+    }
 }
 
 impl ZmodemHold {
@@ -380,6 +395,36 @@ impl ZmodemHold {
         Some(std::mem::take(&mut state.bytes))
     }
 
+    /// 阻塞等待暂缓内容超时可放行；事件驱动，不做周期轮询。
+    ///
+    /// 返回 `Some(bytes)` 的条件与 [`Self::take_stale`] 相同。没有暂缓内容时最多等待
+    /// `max_wait`，期间若有新字节写入会立即被唤醒；超过 `max_wait` 且仍无可放行
+    /// 内容时返回 `None`（调用方借此周期性检查停止标志）。
+    pub fn wait_take_stale(&self, timeout: Duration, max_wait: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + max_wait;
+        let mut state = self.inner.lock().ok()?;
+        loop {
+            let now = Instant::now();
+            let wait_for = deadline.saturating_duration_since(now);
+            if wait_for.is_zero() {
+                return None;
+            }
+            if state.bytes.is_empty() {
+                let (guard, _) = self.wake.wait_timeout(state, wait_for).ok()?;
+                state = guard;
+                continue;
+            }
+            let since = state.since.unwrap_or(now);
+            let elapsed = since.elapsed();
+            if elapsed >= timeout {
+                state.since = None;
+                return Some(std::mem::take(&mut state.bytes));
+            }
+            let (guard, _) = self.wake.wait_timeout(state, (timeout - elapsed).min(wait_for)).ok()?;
+            state = guard;
+        }
+    }
+
     fn take(&self) -> Vec<u8> {
         match self.inner.lock() {
             Ok(mut state) => {
@@ -394,6 +439,7 @@ impl ZmodemHold {
         if let Ok(mut state) = self.inner.lock() {
             state.since = if bytes.is_empty() { None } else { Some(Instant::now()) };
             state.bytes = bytes;
+            self.wake.notify_all();
         }
     }
 }
@@ -1462,6 +1508,48 @@ mod tests {
             Some(b"*".to_vec())
         );
         assert!(scanner.hold().is_empty());
+    }
+
+    #[test]
+    fn wait_take_stale_wakes_on_store_and_releases_after_timeout() {
+        // 无暂缓内容：最多等待 max_wait 后返回 None
+        let hold = ZmodemHold::default();
+        let start = Instant::now();
+        assert_eq!(
+            hold.wait_take_stale(Duration::from_millis(5), Duration::from_millis(30)),
+            None
+        );
+        assert!(start.elapsed() >= Duration::from_millis(25));
+
+        // 存入后被唤醒，超时即取走（无需调用方轮询）
+        let holder = hold.clone();
+        let storer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            holder.store(b"*".to_vec());
+        });
+        let start = Instant::now();
+        assert_eq!(
+            hold.wait_take_stale(PARTIAL_HOLD_TIMEOUT, Duration::from_millis(500)),
+            Some(b"*".to_vec())
+        );
+        assert!(start.elapsed() < Duration::from_millis(250));
+        storer.join().unwrap();
+        assert!(hold.is_empty());
+
+        // 后续字节在超时前到达会重置计时，最终取走合并后的 "**"
+        hold.store(b"*".to_vec());
+        std::thread::sleep(Duration::from_millis(3));
+        let holder = hold.clone();
+        let storer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3));
+            holder.store(b"**".to_vec());
+        });
+        assert_eq!(
+            hold.wait_take_stale(PARTIAL_HOLD_TIMEOUT, Duration::from_millis(500)),
+            Some(b"**".to_vec())
+        );
+        storer.join().unwrap();
+        assert!(hold.is_empty());
     }
 
     #[test]

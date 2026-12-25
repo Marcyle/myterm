@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const SESSION_HISTORY_LIMIT: usize = 1024;
@@ -172,58 +172,169 @@ pub fn push_history_entry(
     push_rich_history_entry(entries, HistoryEntry::new(command), limit)
 }
 
-/// InlineSuggest 策略链匹配排名
-///
-/// 按优先级返回匹配等级：
-/// - 0: 前缀匹配（ghost text 可直接追加后缀）
-/// - 1: 单词前缀匹配（命令中某个 token 以 query 开头）
-/// - 2: 子串包含匹配
-fn suggestion_rank(command: &str, query: &str) -> Option<u8> {
-    if command.starts_with(query) {
-        Some(0)
-    } else if has_token_prefix(command, query) {
-        Some(1)
-    } else if has_token_initialism_prefix(command, query) {
-        Some(2)
-    } else if command.contains(query) {
-        Some(3)
-    } else if is_subsequence(query, command) {
-        Some(4)
-    } else {
-        None
-    }
+/// 预处理后的单条历史命令，供 [`HistoryIndex`] 在多次查询间复用。
+#[derive(Debug, Clone)]
+struct IndexedCommand {
+    command: String,
+    lowered: String,
+    initialism: String,
+    frecency: Option<f64>,
 }
 
-/// 从 session (HistoryEntry) + persisted (String) 中收集唯一命令
-fn collect_unique_commands(session: &VecDeque<HistoryEntry>, persisted: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut commands = Vec::new();
-
-    for entry in session.iter().rev() {
-        if seen.insert(entry.command.clone()) {
-            commands.push(entry.command.clone());
-        }
-    }
-    for command in persisted.iter().rev() {
-        if seen.insert(command.clone()) {
-            commands.push(command.clone());
+impl IndexedCommand {
+    fn new(command: &str, frecency: Option<f64>) -> Self {
+        Self {
+            command: command.to_string(),
+            lowered: command.to_lowercase(),
+            initialism: token_initialism(command),
+            frecency,
         }
     }
 
-    commands
+    /// 匹配等级：
+    /// - 0: 前缀匹配（ghost text 可直接追加后缀）
+    /// - 1: 单词前缀匹配（命令中某个 token 以 query 开头）
+    /// - 2: token 首字母缩写前缀匹配（query 至少 2 个字符）
+    /// - 3: 子串包含匹配
+    /// - 4: 子序列匹配
+    fn rank(&self, lowered_query: &str) -> Option<u8> {
+        if self.lowered.starts_with(lowered_query) {
+            Some(0)
+        } else if has_token_prefix(&self.lowered, lowered_query) {
+            Some(1)
+        } else if lowered_query.len() >= 2 && self.initialism.starts_with(lowered_query) {
+            Some(2)
+        } else if self.lowered.contains(lowered_query) {
+            Some(3)
+        } else if is_subsequence(lowered_query, &self.lowered) {
+            Some(4)
+        } else {
+            None
+        }
+    }
 }
 
-/// 按 frecency 评分对 session 条目排序的辅助
+/// 预处理后的历史命令索引。
 ///
-/// 返回 (command, frecency_score) 映射
-fn build_frecency_map(
-    session: &VecDeque<HistoryEntry>,
-    current_cwd: Option<&str>,
-) -> std::collections::HashMap<String, f64> {
-    session
-        .iter()
-        .map(|entry| (entry.command.clone(), entry.frecency_score(current_cwd)))
-        .collect()
+/// 把「去重 + 小写化 + token 首字母缩写 + frecency 评分」从每次按键查询里移出来：
+/// 历史 revision 不变时索引只构建一次，后续建议/搜索只做线性扫描与排序，
+/// 不再每次按键都克隆数千条命令、重复分配小写字符串。
+#[derive(Debug, Default, Clone)]
+pub struct HistoryIndex {
+    entries: Vec<IndexedCommand>,
+}
+
+impl HistoryIndex {
+    pub fn build(
+        session: &VecDeque<HistoryEntry>,
+        persisted: &[String],
+        current_cwd: Option<&str>,
+    ) -> Self {
+        // 与旧的 frecency 映射一致：同一命令多次出现时取最后一条的评分
+        let mut frecency_map: HashMap<&str, f64> = HashMap::with_capacity(session.len());
+        for entry in session.iter() {
+            frecency_map.insert(entry.command.as_str(), entry.frecency_score(current_cwd));
+        }
+
+        let mut seen: HashSet<&str> = HashSet::with_capacity(session.len() + persisted.len());
+        let mut entries = Vec::with_capacity(session.len() + persisted.len());
+        // session 中较新的命令在前，其次是被持久化历史中较新的命令在前
+        for entry in session.iter().rev() {
+            if seen.insert(entry.command.as_str()) {
+                entries.push(IndexedCommand::new(
+                    &entry.command,
+                    frecency_map.get(entry.command.as_str()).copied(),
+                ));
+            }
+        }
+        for command in persisted.iter().rev() {
+            if seen.insert(command.as_str()) {
+                entries.push(IndexedCommand::new(command, None));
+            }
+        }
+
+        Self { entries }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// InlineSuggest 查询：按匹配等级 + frecency 排序返回前 `limit` 条。
+    pub fn suggestions(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let limit = limit.max(1);
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+
+        let lowered_prefix = prefix.to_lowercase();
+        let mut matches: Vec<(u8, i64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let rank = entry.rank(&lowered_prefix)?;
+                // 使用 frecency 的负数作为排序键（越高越优先 → 负数越小排在前面）；
+                // persisted-only 命令没有 frecency，按 0 处理
+                let neg_frecency = entry
+                    .frecency
+                    .map(|score| (-score * 1000.0) as i64)
+                    .unwrap_or(0);
+                Some((rank, neg_frecency, index))
+            })
+            .collect();
+        rank_and_truncate(&mut matches, limit);
+        matches
+            .into_iter()
+            .map(|(_, _, index)| self.entries[index].command.clone())
+            .collect()
+    }
+
+    /// Ctrl+R 搜索：空查询返回最新的 `limit` 条命令。
+    pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        let limit = limit.max(1);
+        let query = query.trim();
+        if query.is_empty() {
+            return self
+                .entries
+                .iter()
+                .take(limit)
+                .map(|entry| entry.command.clone())
+                .collect();
+        }
+
+        let lowered_query = query.to_lowercase();
+        let mut matches: Vec<(u8, i64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(recency, entry)| {
+                let rank = entry.rank(&lowered_query)?;
+                // persisted-only 命令没有 frecency，用出现顺序作为稳定的次级排序键
+                let neg_frecency = entry
+                    .frecency
+                    .map(|score| (-score * 1000.0) as i64)
+                    .unwrap_or(recency as i64);
+                Some((rank, neg_frecency, recency))
+            })
+            .collect();
+        rank_and_truncate(&mut matches, limit);
+        matches
+            .into_iter()
+            .map(|(_, _, index)| self.entries[index].command.clone())
+            .collect()
+    }
+}
+
+/// 稳定排序后截断：同等级、同评分时保持索引顺序（session 新的在前，其次 persisted 新的在前）。
+fn rank_and_truncate(matches: &mut Vec<(u8, i64, usize)>, limit: usize) {
+    matches.sort_by_key(|(rank, neg_frecency, _)| (*rank, *neg_frecency));
+    matches.truncate(limit);
 }
 
 pub fn collect_history_suggestions(
@@ -242,33 +353,7 @@ pub fn collect_history_suggestions_with_cwd(
     limit: usize,
     current_cwd: Option<&str>,
 ) -> Vec<String> {
-    let limit = limit.max(1);
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        return Vec::new();
-    }
-
-    let commands = collect_unique_commands(session, persisted);
-    let lowered_prefix = prefix.to_lowercase();
-    let frecency_map = build_frecency_map(session, current_cwd);
-
-    let mut matches: Vec<(u8, i64, String)> = commands
-        .into_iter()
-        .filter_map(|command| {
-            let lowered_command = command.to_lowercase();
-            let rank = suggestion_rank(&lowered_command, &lowered_prefix)?;
-            // 使用 frecency 的负数作为排序键（越高越优先 → 负数越小排在前面）
-            let neg_frecency = frecency_map
-                .get(&command)
-                .map(|s| (-s * 1000.0) as i64)
-                .unwrap_or(0);
-            Some((rank, neg_frecency, command))
-        })
-        .collect();
-
-    matches.sort_by_key(|(rank, neg_frecency, _)| (*rank, *neg_frecency));
-    matches.truncate(limit);
-    matches.into_iter().map(|(_, _, command)| command).collect()
+    HistoryIndex::build(session, persisted, current_cwd).suggestions(prefix, limit)
 }
 
 fn has_token_prefix(command: &str, query: &str) -> bool {
@@ -287,13 +372,6 @@ fn token_initialism(command: &str) -> String {
                 .map(|ch| ch.to_ascii_lowercase())
         })
         .collect()
-}
-
-fn has_token_initialism_prefix(command: &str, query: &str) -> bool {
-    if query.len() < 2 {
-        return false;
-    }
-    token_initialism(command).starts_with(query)
 }
 
 fn is_subsequence(query: &str, command: &str) -> bool {
@@ -321,32 +399,7 @@ pub fn collect_history_search_results(
     query: &str,
     limit: usize,
 ) -> Vec<String> {
-    let limit = limit.max(1);
-    let query = query.trim();
-    let commands = collect_unique_commands(session, persisted);
-    if query.is_empty() {
-        return commands.into_iter().take(limit).collect();
-    }
-
-    let frecency_map = build_frecency_map(session, None);
-    let lowered_query = query.to_lowercase();
-    let mut matches = commands
-        .into_iter()
-        .enumerate()
-        .filter_map(|(recency, command)| {
-            let lowered_command = command.to_lowercase();
-            let rank = suggestion_rank(&lowered_command, &lowered_query)?;
-            let neg_frecency = frecency_map
-                .get(&command)
-                .map(|s| (-s * 1000.0) as i64)
-                .unwrap_or(recency as i64);
-            Some((rank, neg_frecency, command))
-        })
-        .collect::<Vec<_>>();
-
-    matches.sort_by_key(|(rank, neg_frecency, _)| (*rank, *neg_frecency));
-    matches.truncate(limit);
-    matches.into_iter().map(|(_, _, command)| command).collect()
+    HistoryIndex::build(session, persisted, None).search(query, limit)
 }
 
 #[cfg(test)]

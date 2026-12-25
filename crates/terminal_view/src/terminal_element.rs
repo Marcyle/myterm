@@ -190,30 +190,37 @@ impl DecorationManager {
         }
     }
 
-    /// Collect decorations from all addons
+    /// Collect decorations from all addons.
+    ///
+    /// 返回装饰集合是否相对上一帧发生变化；未变化时保留旧映射，
+    /// 调用方不必因存在装饰而每帧全量重建缓存。
     pub fn collect_from_addons(
         &mut self,
         addon_manager: &AddonManager,
         visible_lines: Range<usize>,
         display_offset: usize,
-    ) {
-        self.decorations_by_line.clear();
+    ) -> bool {
+        let mut next: HashMap<usize, Vec<DecorationSpan>> = HashMap::new();
 
         // Collect decorations from each addon
         for addon in addon_manager.iter_addons() {
             let decorations = addon.provide_decorations(visible_lines.clone(), display_offset);
 
             for deco in decorations {
-                self.decorations_by_line
-                    .entry(deco.line)
-                    .or_insert_with(Vec::new)
-                    .push(deco);
+                next.entry(deco.line).or_insert_with(Vec::new).push(deco);
             }
         }
 
         // Sort decorations by priority (ascending, so lower priority first)
-        for decorations in self.decorations_by_line.values_mut() {
+        for decorations in next.values_mut() {
             decorations.sort_by_key(|d| d.decoration.priority());
+        }
+
+        if next == self.decorations_by_line {
+            false
+        } else {
+            self.decorations_by_line = next;
+            true
         }
     }
 
@@ -279,13 +286,43 @@ pub struct CachedLine {
 #[derive(Clone)]
 pub struct CachedTextRun {
     pub start_col: usize,
-    pub text: String,
+    /// 以 SharedString 存储：paint 时 clone 只是引用计数递增，
+    /// 不再每帧为每个文本 run 重新分配字符串。
+    pub text: SharedString,
     pub color: Hsla,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
     pub col_width: usize,
     pub is_wide: bool,
+}
+
+/// 构建缓存行时用于拼接字符合并 run 的临时结构，
+/// 行构建结束后一次性转为 SharedString 的 [`CachedTextRun`]。
+struct PendingTextRun {
+    start_col: usize,
+    text: String,
+    color: Hsla,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    col_width: usize,
+    is_wide: bool,
+}
+
+impl PendingTextRun {
+    fn into_cached(self) -> CachedTextRun {
+        CachedTextRun {
+            start_col: self.start_col,
+            text: SharedString::from(self.text),
+            color: self.color,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            col_width: self.col_width,
+            is_wide: self.is_wide,
+        }
+    }
 }
 
 /// 单个 cell 内的几何块字符渲染数据
@@ -309,7 +346,9 @@ pub struct BlockRect {
 
 /// Terminal rendering cache maintained by TerminalView
 pub struct RenderCache {
-    lines: Vec<CachedLine>,
+    /// 以 Rc 共享给渲染元素：每帧 `into_element` 只做 O(1) 引用计数拷贝，
+    /// 不再深拷贝整屏的 CachedLine（更新时才 `Rc::make_mut`）。
+    lines: std::rc::Rc<Vec<CachedLine>>,
     cursor: Option<CachedCursor>,
     num_cols: usize,
     num_lines: usize,
@@ -368,14 +407,16 @@ impl RenderCache {
         let num_cols = num_cols.min(TERMINAL_SURFACE_MAX_COLS);
         let default_bg = convert_color(Color::Named(NamedColor::Background), &colors);
         Self {
-            lines: vec![
-                CachedLine {
-                    background_rects: Vec::new(),
-                    text_runs: Vec::new(),
-                    block_glyphs: Vec::new(),
-                };
-                num_lines
-            ],
+            lines: std::rc::Rc::new(
+                vec![
+                    CachedLine {
+                        background_rects: Vec::new(),
+                        text_runs: Vec::new(),
+                        block_glyphs: Vec::new(),
+                    };
+                    num_lines
+                ],
+            ),
             cursor: None,
             num_cols,
             num_lines,
@@ -422,8 +463,9 @@ impl RenderCache {
 
         // Collect decorations from all addons
         let display_offset = term.grid().display_offset();
-        self.decoration_manager
-            .collect_from_addons(addon_manager, 0..num_lines, display_offset);
+        let decorations_changed =
+            self.decoration_manager
+                .collect_from_addons(addon_manager, 0..num_lines, display_offset);
 
         // Check if custom foreground changed
         let fg_changed = theme.foreground != self.custom_foreground;
@@ -447,15 +489,15 @@ impl RenderCache {
             self.default_bg = convert_color(Color::Named(NamedColor::Background), &self.colors);
         }
 
-        // 主题颜色变化或存在装饰时保守全量重建。
-        let has_decorations = !self.decoration_manager.decorations_by_line.is_empty();
-        if fg_changed || bg_changed || colors_changed || has_decorations {
+        // 主题颜色变化或装饰实际变化时才全量重建；
+        // 仅“存在装饰”不再触发每帧全量重建。
+        if fg_changed || bg_changed || colors_changed || decorations_changed {
             tracing::debug!(
                 target: "terminal_residue",
                 fg_changed,
                 bg_changed,
                 colors_changed,
-                has_decorations,
+                decorations_changed,
                 num_lines,
                 "rebuild_all (forced by theme/decoration)"
             );
@@ -532,7 +574,8 @@ impl RenderCache {
         let shrinking_cols = num_cols < self.num_cols;
         self.num_lines = num_lines;
         self.num_cols = num_cols;
-        self.lines.resize(
+        let lines = std::rc::Rc::make_mut(&mut self.lines);
+        lines.resize(
             num_lines,
             CachedLine {
                 background_rects: Vec::new(),
@@ -543,10 +586,10 @@ impl RenderCache {
         self.left_edge_fingerprint.resize(num_lines, 0);
         if shrinking || shrinking_cols {
             if shrinking {
-                self.lines.shrink_to_fit();
+                lines.shrink_to_fit();
                 self.left_edge_fingerprint.shrink_to_fit();
             }
-            for line in &mut self.lines {
+            for line in lines.iter_mut() {
                 line.background_rects.shrink_to_fit();
                 line.text_runs.shrink_to_fit();
                 line.block_glyphs.shrink_to_fit();
@@ -566,7 +609,7 @@ impl RenderCache {
         let selection = &content.selection;
 
         // Clear all lines
-        for line in &mut self.lines {
+        for line in std::rc::Rc::make_mut(&mut self.lines).iter_mut() {
             line.background_rects.clear();
             line.text_runs.clear();
             line.block_glyphs.clear();
@@ -610,31 +653,34 @@ impl RenderCache {
 
         // 调试日志:统计 cache 重建后各行的内容分布。
         // 关注底部最后 8 行,若 TUI 仅画了上半部,底部 8 行的 text/bg 应该为空。
-        let total = self.lines.len();
-        let non_empty_lines = self
-            .lines
-            .iter()
-            .filter(|l| !l.text_runs.is_empty() || !l.background_rects.is_empty())
-            .count();
-        let mut tail_summary = Vec::new();
-        let tail_start = total.saturating_sub(8);
-        for idx in tail_start..total {
-            let l = &self.lines[idx];
-            tail_summary.push(format!(
-                "[{idx}] bg={} text={} cols={}",
-                l.background_rects.len(),
-                l.text_runs.len(),
-                l.text_runs.iter().map(|r| r.col_width).sum::<usize>(),
-            ));
+        // 日志未启用时跳过统计与格式化，避免全量重建时白白分配字符串。
+        if tracing::enabled!(target: "terminal_residue", tracing::Level::DEBUG) {
+            let total = self.lines.len();
+            let non_empty_lines = self
+                .lines
+                .iter()
+                .filter(|l| !l.text_runs.is_empty() || !l.background_rects.is_empty())
+                .count();
+            let mut tail_summary = Vec::new();
+            let tail_start = total.saturating_sub(8);
+            for idx in tail_start..total {
+                let l = &self.lines[idx];
+                tail_summary.push(format!(
+                    "[{idx}] bg={} text={} cols={}",
+                    l.background_rects.len(),
+                    l.text_runs.len(),
+                    l.text_runs.iter().map(|r| r.col_width).sum::<usize>(),
+                ));
+            }
+            tracing::debug!(
+                target: "terminal_residue",
+                total_lines = total,
+                non_empty_lines,
+                in_alt_screen = content.mode.contains(TermMode::ALT_SCREEN),
+                tail = tail_summary.join(" | "),
+                "rebuild_all done"
+            );
         }
-        tracing::debug!(
-            target: "terminal_residue",
-            total_lines = total,
-            non_empty_lines,
-            in_alt_screen = content.mode.contains(TermMode::ALT_SCREEN),
-            tail = tail_summary.join(" | "),
-            "rebuild_all done"
-        );
     }
 
     /// Rebuild specified lines
@@ -680,9 +726,12 @@ impl RenderCache {
         // Rebuild specified lines
         for &line_idx in &lines_set {
             if line_idx < self.num_lines {
-                self.lines[line_idx].background_rects.clear();
-                self.lines[line_idx].text_runs.clear();
-                self.lines[line_idx].block_glyphs.clear();
+                {
+                    let lines = std::rc::Rc::make_mut(&mut self.lines);
+                    lines[line_idx].background_rects.clear();
+                    lines[line_idx].text_runs.clear();
+                    lines[line_idx].block_glyphs.clear();
+                }
                 let cells = std::mem::take(&mut line_cells[line_idx]);
                 self.build_line_cache(line_idx, cells);
             }
@@ -810,9 +859,10 @@ impl RenderCache {
 
         cells.sort_unstable_by_key(|c| c.column);
 
-        let line = &mut self.lines[line_idx];
+        let lines = std::rc::Rc::make_mut(&mut self.lines);
+        let line = &mut lines[line_idx];
         let mut bg_span: Option<(usize, Hsla)> = None;
-        let mut text_run: Option<CachedTextRun> = None;
+        let mut text_run: Option<PendingTextRun> = None;
 
         for cell in &cells {
             // Get base colors from terminal
@@ -900,7 +950,7 @@ impl RenderCache {
             // Skip blank characters
             if cell.c == '\0' || cell.c == ' ' {
                 if let Some(run) = text_run.take() {
-                    line.text_runs.push(run);
+                    line.text_runs.push(run.into_cached());
                 }
                 continue;
             }
@@ -908,7 +958,7 @@ impl RenderCache {
             // 块状字符走几何路径，避免不同字体渲染出现接缝
             if let Some(rects) = block_element_geometry(cell.c) {
                 if let Some(run) = text_run.take() {
-                    line.text_runs.push(run);
+                    line.text_runs.push(run.into_cached());
                 }
                 line.block_glyphs.push(CachedBlockGlyph {
                     column: cell.column,
@@ -942,9 +992,9 @@ impl RenderCache {
                 run.col_width += 1;
             } else {
                 if let Some(run) = text_run.take() {
-                    line.text_runs.push(run);
+                    line.text_runs.push(run.into_cached());
                 }
-                text_run = Some(CachedTextRun {
+                text_run = Some(PendingTextRun {
                     start_col: cell.column,
                     text: cell.c.to_string(),
                     color: fg,
@@ -962,7 +1012,7 @@ impl RenderCache {
             line.background_rects.push((start, self.num_cols, color));
         }
         if let Some(run) = text_run {
-            line.text_runs.push(run);
+            line.text_runs.push(run.into_cached());
         }
     }
 
@@ -1105,7 +1155,7 @@ impl<'a> IntoElement for TerminalElement<'a> {
 }
 
 pub struct TerminalElementImpl {
-    lines: Vec<CachedLine>,
+    lines: std::rc::Rc<Vec<CachedLine>>,
     cursor: Option<CachedCursor>,
     num_cols: usize,
     /// 主题定义的前景色
@@ -1340,7 +1390,7 @@ impl Element for TerminalElementImpl {
                 };
 
                 let shaped = window.text_system().shape_line(
-                    run.text.clone().into(),
+                    run.text.clone(),
                     self.font_size,
                     &[TextRun {
                         len: run.text.len(),
@@ -2063,9 +2113,11 @@ mod tests {
         use gpui::hsla;
 
         let mut cache = RenderCache::new(24, 80, Colors::default());
-        cache.lines[0].text_runs.push(CachedTextRun {
+        std::rc::Rc::make_mut(&mut cache.lines)[0]
+            .text_runs
+            .push(CachedTextRun {
             start_col: 4,
-            text: "中".to_string(),
+            text: "中".into(),
             color: hsla(0.0, 0.0, 1.0, 1.0),
             bold: false,
             italic: false,
