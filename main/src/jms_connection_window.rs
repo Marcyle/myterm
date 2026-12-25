@@ -353,11 +353,11 @@ impl JmsConnectionWindow {
                     cx.notify();
                 });
             }
-            Ok(jms::WebLoginResult::MfaRequired) => {
+            Ok(jms::WebLoginResult::MfaRequired { error }) => {
                 let _ = this.update(cx, |this, cx| {
                     this.client = Some(client);
                     this.state = ConnectionState::MfaInput;
-                    this.error_message = None;
+                    this.error_message = error;
                     cx.notify();
                 });
             }

@@ -43,8 +43,8 @@ use terminal_view::{SshFormWindow, SshFormWindowConfig};
 use crate::home::home_connection_quick_open::ConnectionQuickOpenDelegate;
 use crate::home::home_export_import::{
     ExportFormat, ExportScope, ImportCategory, ImportPreflightReport, MergeStrategy,
-    build_export_item, generate_export_content, parse_import_payload, plan_import_execution,
-    preflight_import, sample_import_json, save_export_file,
+    build_export_item, generate_export_content, missing_import_groups, parse_import_payload,
+    plan_import_execution, preflight_import, sample_import_json, save_export_file,
 };
 use crate::home::home_strategy::build_connection_open_strategy;
 use crate::home::home_workspace_filter::show_workspace_dialog;
@@ -1122,9 +1122,33 @@ impl HomePage {
             return;
         };
         let strategy = self.import_merge_strategy;
-        let (to_create, to_update) = plan_import_execution(&report, strategy, &self.workspaces);
-
         let storage = cx.global::<GlobalStorageState>().storage.clone();
+
+        // 导入文件里出现但本地还不存在的分组：先按 group 名创建分组，连接才能挂到对应分组下
+        let mut created_groups = 0usize;
+        let missing_groups = missing_import_groups(&report, strategy, &self.workspaces);
+        if !missing_groups.is_empty() {
+            if let Some(repo) = storage.get::<WorkspaceRepository>() {
+                for name in missing_groups {
+                    let mut workspace = Workspace::new(name);
+                    match repo.insert(&mut workspace) {
+                        Ok(id) => {
+                            self.workspaces.push(workspace);
+                            emit_connection_event(
+                                ConnectionDataEvent::WorkspaceCreated { workspace_id: id },
+                                cx,
+                            );
+                            created_groups += 1;
+                        }
+                        Err(e) => {
+                            tracing::error!("导入时创建分组失败: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (to_create, to_update) = plan_import_execution(&report, strategy, &self.workspaces);
         let mut added_count = 0;
         let mut updated_count = 0;
 
@@ -1156,12 +1180,20 @@ impl HomePage {
 
         self.import_modal_open = false;
         self.import_step = ImportStep::Step1;
+        let group_suffix = if created_groups > 0 {
+            format!("，新建分组 {}", created_groups)
+        } else {
+            String::new()
+        };
         let summary_msg = if strategy == MergeStrategy::Overwrite {
-            format!("导入完成：新增 {}，覆盖冲突 {}", added_count, updated_count)
+            format!(
+                "导入完成：新增 {}，覆盖冲突 {}{}",
+                added_count, updated_count, group_suffix
+            )
         } else {
             format!(
-                "导入完成：新增 {}，保留本地冲突 {}",
-                added_count, report.conflict_count
+                "导入完成：新增 {}，保留本地冲突 {}{}",
+                added_count, report.conflict_count, group_suffix
             )
         };
         window.push_notification(summary_msg, cx);

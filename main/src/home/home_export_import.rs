@@ -1,6 +1,8 @@
 use anyhow::{Context as _, Result};
 use chrono::Utc;
-use one_core::storage::{ConnectionType, SshAuthMethod, SshParams, StoredConnection, Workspace};
+use one_core::storage::{
+    ConnectionType, JmsParams, SshAuthMethod, SshParams, StoredConnection, Workspace,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -484,6 +486,10 @@ pub fn preflight_import(
             if local_tags != item.tags {
                 diffs.push("标签差异".to_string());
             }
+            let local_protocol = connection_type_label(local.connection_type);
+            if !protocol_matches(&item.protocol, local.connection_type) {
+                diffs.push(format!("类型变更: {} → {}", local_protocol, item.protocol));
+            }
 
             if diffs.is_empty() {
                 report.same_count += 1;
@@ -516,6 +522,119 @@ pub fn preflight_import(
     report
 }
 
+/// 导出文件里的协议标识（大小写不敏感）是否与本地连接类型一致
+fn protocol_matches(protocol: &str, connection_type: ConnectionType) -> bool {
+    let p = protocol.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "jms" | "jumpserver" => connection_type == ConnectionType::Jms,
+        "ssh" | "sftp" | "ssh/sftp" | "sshsftp" => connection_type == ConnectionType::SshSftp,
+        "portforwarding" | "port-forwarding" | "port_forwarding" => {
+            connection_type == ConnectionType::PortForwarding
+        }
+        "all" => connection_type == ConnectionType::All,
+        _ => connection_type == ConnectionType::SshSftp,
+    }
+}
+
+fn connection_type_label(connection_type: ConnectionType) -> &'static str {
+    match connection_type {
+        ConnectionType::SshSftp => "SSH",
+        ConnectionType::PortForwarding => "PortForwarding",
+        ConnectionType::Jms => "JMS",
+        ConnectionType::All => "All",
+    }
+}
+
+/// 按导出条目的 `protocol` 还原对应类型的连接（SSH 或 JMS）
+fn build_imported_connection(
+    item: &ExportConnectionItem,
+    ws_id: Option<i64>,
+) -> StoredConnection {
+    let mut conn = if protocol_matches(&item.protocol, ConnectionType::Jms) {
+        let params = JmsParams {
+            url: item.host.clone(),
+            username: item.user.clone(),
+            password: item.password.clone().unwrap_or_default(),
+            use_local_proxy: true,
+        };
+        StoredConnection::new_jms(item.name.clone(), params, ws_id)
+    } else {
+        let auth_method = match &item.password {
+            Some(pwd) if !pwd.is_empty() => SshAuthMethod::Password {
+                password: pwd.clone(),
+            },
+            _ => SshAuthMethod::Agent,
+        };
+        let params = SshParams {
+            host: item.host.clone(),
+            port: item.port,
+            username: item.user.clone(),
+            auth_method,
+            connect_timeout: None,
+            keepalive_interval: None,
+            keepalive_max: None,
+            default_directory: None,
+            init_script: None,
+            disable_shell_integration: None,
+            jump_server: None,
+            proxy: None,
+        };
+        StoredConnection::new_ssh(item.name.clone(), params, ws_id)
+    };
+    conn.env = item.env.clone();
+    conn.tags = if item.tags.is_empty() {
+        None
+    } else {
+        Some(item.tags.clone())
+    };
+    conn
+}
+
+/// 按分组名解析本地工作区 ID（分组名做 trim 后比较）
+fn resolve_workspace_id(group: Option<&str>, workspaces: &[Workspace]) -> Option<i64> {
+    let name = group.map(str::trim).filter(|g| !g.is_empty())?;
+    workspaces
+        .iter()
+        .find(|w| w.name.trim() == name)
+        .and_then(|w| w.id)
+}
+
+/// 执行导入前需要新建的分组名列表（去重、忽略空白名、跳过已存在的分组）
+pub fn missing_import_groups(
+    report: &ImportPreflightReport,
+    strategy: MergeStrategy,
+    workspaces: &[Workspace],
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for preflight in &report.items {
+        let included = match preflight.category {
+            ImportCategory::New => true,
+            ImportCategory::Conflict { .. } => strategy == MergeStrategy::Overwrite,
+            ImportCategory::Same => false,
+        };
+        if !included {
+            continue;
+        }
+        let Some(group) = preflight
+            .item
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        else {
+            continue;
+        };
+        if workspaces.iter().any(|w| w.name.trim() == group) {
+            continue;
+        }
+        if names.iter().any(|n| n == group) {
+            continue;
+        }
+        names.push(group.to_owned());
+    }
+    names
+}
+
 /// 生成待创建与待更新的 StoredConnection 实体（纯内存计算，不写库）
 pub fn plan_import_execution(
     report: &ImportPreflightReport,
@@ -528,90 +647,16 @@ pub fn plan_import_execution(
     for preflight in &report.items {
         match &preflight.category {
             ImportCategory::New => {
-                let ws_id = preflight.item.group.as_ref().and_then(|gname| {
-                    workspaces
-                        .iter()
-                        .find(|w| &w.name == gname)
-                        .and_then(|w| w.id)
-                });
-                let auth_method = if let Some(pwd) = &preflight.item.password {
-                    if !pwd.is_empty() {
-                        SshAuthMethod::Password {
-                            password: pwd.clone(),
-                        }
-                    } else {
-                        SshAuthMethod::Agent
-                    }
-                } else {
-                    SshAuthMethod::Agent
-                };
-                let params = SshParams {
-                    host: preflight.item.host.clone(),
-                    port: preflight.item.port,
-                    username: preflight.item.user.clone(),
-                    auth_method,
-                    connect_timeout: None,
-                    keepalive_interval: None,
-                    keepalive_max: None,
-                    default_directory: None,
-                    init_script: None,
-                    disable_shell_integration: None,
-                    jump_server: None,
-                    proxy: None,
-                };
-                let mut conn =
-                    StoredConnection::new_ssh(preflight.item.name.clone(), params, ws_id);
-                conn.env = preflight.item.env.clone();
-                conn.tags = if preflight.item.tags.is_empty() {
-                    None
-                } else {
-                    Some(preflight.item.tags.clone())
-                };
-                to_create.push(conn);
+                let ws_id = resolve_workspace_id(preflight.item.group.as_deref(), workspaces);
+                to_create.push(build_imported_connection(&preflight.item, ws_id));
             }
             ImportCategory::Conflict { .. } => {
                 if strategy == MergeStrategy::Overwrite {
                     if let Some(local_id) = preflight.local_conn_id {
-                        let ws_id = preflight.item.group.as_ref().and_then(|gname| {
-                            workspaces
-                                .iter()
-                                .find(|w| &w.name == gname)
-                                .and_then(|w| w.id)
-                        });
-                        let auth_method = if let Some(pwd) = &preflight.item.password {
-                            if !pwd.is_empty() {
-                                SshAuthMethod::Password {
-                                    password: pwd.clone(),
-                                }
-                            } else {
-                                SshAuthMethod::Agent
-                            }
-                        } else {
-                            SshAuthMethod::Agent
-                        };
-                        let params = SshParams {
-                            host: preflight.item.host.clone(),
-                            port: preflight.item.port,
-                            username: preflight.item.user.clone(),
-                            auth_method,
-                            connect_timeout: None,
-                            keepalive_interval: None,
-                            keepalive_max: None,
-                            default_directory: None,
-                            init_script: None,
-                            disable_shell_integration: None,
-                            jump_server: None,
-                            proxy: None,
-                        };
-                        let mut conn =
-                            StoredConnection::new_ssh(preflight.item.name.clone(), params, ws_id);
+                        let ws_id =
+                            resolve_workspace_id(preflight.item.group.as_deref(), workspaces);
+                        let mut conn = build_imported_connection(&preflight.item, ws_id);
                         conn.id = Some(local_id);
-                        conn.env = preflight.item.env.clone();
-                        conn.tags = if preflight.item.tags.is_empty() {
-                            None
-                        } else {
-                            Some(preflight.item.tags.clone())
-                        };
                         to_update.push((local_id, conn));
                     }
                 }
@@ -783,5 +828,148 @@ mod tests {
         assert_eq!(update_2.len(), 1);
         assert_eq!(update_2[0].0, 101);
         assert_eq!(update_2[0].1.name, "k8s-master-1（HA 改造后改名）");
+    }
+
+    #[test]
+    fn test_import_preserves_jms_and_ssh_protocol() {
+        let imported = vec![
+            ExportConnectionItem {
+                name: "jms-prod".into(),
+                group: Some("运维".into()),
+                protocol: "JMS".into(),
+                user: "alice".into(),
+                host: "https://jms.example.com".into(),
+                port: 22,
+                password: Some("pwd".into()),
+                env: None,
+                tags: vec![],
+            },
+            ExportConnectionItem {
+                name: "ssh-box".into(),
+                group: None,
+                protocol: "SSH".into(),
+                user: "root".into(),
+                host: "10.0.0.1".into(),
+                port: 2222,
+                password: None,
+                env: None,
+                tags: vec![],
+            },
+        ];
+        let report = preflight_import(imported, &[]);
+        let workspaces = vec![Workspace {
+            id: Some(7),
+            name: "运维".into(),
+            color: None,
+            icon: None,
+            created_at: None,
+            updated_at: None,
+        }];
+        let (to_create, _) = plan_import_execution(&report, MergeStrategy::KeepLocal, &workspaces);
+        assert_eq!(to_create.len(), 2);
+
+        let jms = to_create.iter().find(|c| c.name == "jms-prod").unwrap();
+        assert_eq!(jms.connection_type, ConnectionType::Jms);
+        assert_eq!(jms.workspace_id, Some(7));
+        let jms_params = jms.to_jms_params().unwrap();
+        assert_eq!(jms_params.url, "https://jms.example.com");
+        assert_eq!(jms_params.username, "alice");
+        assert_eq!(jms_params.password, "pwd");
+
+        let ssh = to_create.iter().find(|c| c.name == "ssh-box").unwrap();
+        assert_eq!(ssh.connection_type, ConnectionType::SshSftp);
+        assert_eq!(ssh.workspace_id, None);
+        let ssh_params = ssh.to_ssh_params().unwrap();
+        assert_eq!(ssh_params.host, "10.0.0.1");
+        assert_eq!(ssh_params.port, 2222);
+    }
+
+    #[test]
+    fn test_import_creates_missing_groups() {
+        let imported = vec![
+            ExportConnectionItem {
+                name: "a".into(),
+                group: Some("新分组".into()),
+                protocol: "JMS".into(),
+                user: "u".into(),
+                host: "https://jms.example.com".into(),
+                port: 22,
+                password: None,
+                env: None,
+                tags: vec![],
+            },
+            ExportConnectionItem {
+                name: "b".into(),
+                group: Some(" 新分组 ".into()),
+                protocol: "SSH".into(),
+                user: "root".into(),
+                host: "10.0.0.2".into(),
+                port: 22,
+                password: None,
+                env: None,
+                tags: vec![],
+            },
+            ExportConnectionItem {
+                name: "c".into(),
+                group: Some("已有分组".into()),
+                protocol: "SSH".into(),
+                user: "root".into(),
+                host: "10.0.0.3".into(),
+                port: 22,
+                password: None,
+                env: None,
+                tags: vec![],
+            },
+        ];
+        let report = preflight_import(imported, &[]);
+        let existing = vec![Workspace {
+            id: Some(1),
+            name: "已有分组".into(),
+            color: None,
+            icon: None,
+            created_at: None,
+            updated_at: None,
+        }];
+        let missing = missing_import_groups(&report, MergeStrategy::KeepLocal, &existing);
+        assert_eq!(missing, vec!["新分组".to_string()]);
+    }
+
+    #[test]
+    fn test_preflight_detects_protocol_conflict() {
+        // 之前被误导入成 SSH 的 JMS 连接：同 host:port:user 时应判定为冲突并提示类型变更
+        let params = SshParams {
+            host: "https://jms.example.com".into(),
+            port: 22,
+            username: "alice".into(),
+            auth_method: SshAuthMethod::Agent,
+            connect_timeout: None,
+            keepalive_interval: None,
+            keepalive_max: None,
+            default_directory: None,
+            init_script: None,
+            disable_shell_integration: None,
+            jump_server: None,
+            proxy: None,
+        };
+        let local = StoredConnection::new_ssh("jms-prod".into(), params, None);
+        let imported = vec![ExportConnectionItem {
+            name: "jms-prod".into(),
+            group: None,
+            protocol: "JMS".into(),
+            user: "alice".into(),
+            host: "https://jms.example.com".into(),
+            port: 22,
+            password: None,
+            env: None,
+            tags: vec![],
+        }];
+        let report = preflight_import(imported, &[local]);
+        assert_eq!(report.conflict_count, 1);
+        match &report.items[0].category {
+            ImportCategory::Conflict { diff_desc, .. } => {
+                assert!(diff_desc.contains("类型变更"));
+            }
+            other => panic!("expected conflict, got {:?}", other),
+        }
     }
 }

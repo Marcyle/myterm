@@ -16,6 +16,9 @@ struct SessionState {
     csrf_token: Option<String>,
     /// 组织 ID
     org_id: String,
+    /// 登录页下发的 `jms_public_key` cookie 原值（浏览器会随请求回传，
+    /// 服务端据此判断是否需要重新生成登录密钥对）
+    public_key_cookie: Option<String>,
 }
 
 /// 解析资产树相关的节点列表。
@@ -155,8 +158,12 @@ impl JmsClient {
 
         // 纯 Web Session 认证:携带已认证的 jms_sessionid + csrf cookie
         if let Some(cookie) = &snapshot.session_cookie {
-            let cookie_value =
-                Self::build_cookie_header(&snapshot.org_id, cookie, snapshot.csrf_token.as_deref());
+            let cookie_value = Self::build_cookie_header(
+                &snapshot.org_id,
+                cookie,
+                snapshot.csrf_token.as_deref(),
+                snapshot.public_key_cookie.as_deref(),
+            );
             builder = builder.header("Cookie", &cookie_value);
         }
 
@@ -212,7 +219,12 @@ impl JmsClient {
     ///
     /// JumpServer 的 Django 会话以 `sessionid`/`jms_sessionid` 双写跟踪同一登录态，
     /// 只携带其中一个会被服务端判定为另一会话，因此所有请求路径统一双写。
-    fn build_cookie_header(org_id: &str, sid: &str, csrf: Option<&str>) -> String {
+    fn build_cookie_header(
+        org_id: &str,
+        sid: &str,
+        csrf: Option<&str>,
+        public_key: Option<&str>,
+    ) -> String {
         let mut cookie = format!(
             "jms_sessionid={sid}; sessionid={sid}; X-JMS-ORG={org}; django_language=zh-hans",
             sid = sid,
@@ -220,6 +232,12 @@ impl JmsClient {
         );
         if let Some(csrf) = csrf {
             cookie.push_str(&format!("; jms_csrftoken={csrf}; csrftoken={csrf}"));
+        }
+        // JumpServer 的 SessionCookieMiddleware 会比对请求里的 jms_public_key 与 session
+        // 中记录的当前公钥，缺失时会重新走一遍换钥流程并覆盖 session 私钥。
+        // 浏览器会自动回传该 cookie，这里保持一致，避免服务端缓存失效时密码解密失败。
+        if let Some(pk) = public_key.filter(|s| !s.is_empty()) {
+            cookie.push_str(&format!("; jms_public_key={pk}"));
         }
         cookie
     }
@@ -239,6 +257,24 @@ impl JmsClient {
             .filter(|s| !s.is_empty())
         {
             state.csrf_token = Some(csrf.clone());
+        }
+        // 服务端换钥后会通过 Set-Cookie 下发新的 jms_public_key，同步更新用于加密的公钥
+        let new_public_key = if let Some(pk) = cookies.get("jms_public_key") {
+            if pk.is_empty() {
+                state.public_key_cookie = None;
+                None
+            } else {
+                state.public_key_cookie = Some(pk.clone());
+                Some(pk.clone())
+            }
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(pk) = new_public_key {
+            self.public_key = Some(pk);
+        } else if cookies.contains_key("jms_public_key") {
+            self.public_key = None;
         }
     }
 
@@ -664,9 +700,7 @@ impl JmsClient {
                     self.lock_session().csrf_token = Some(csrf);
                 }
             }
-            if let Some(pk) = cookies.get("jms_public_key") {
-                self.public_key = Some(pk.clone());
-            }
+            // 公钥与 cookie 已在 absorb_session_cookies 中同步
 
             // JumpServer v4/v5 的登录页引用 session-encrypt.js，密码密文使用
             // `key::encrypted::password` 分隔符；v3 的 encryptPassword 使用单个 `:`。
@@ -747,6 +781,13 @@ impl JmsClient {
 
         // 4. 判定结果
         let location = cookies.get("location").cloned().unwrap_or_default();
+        tracing::info!(
+            target: "jms.client",
+            status,
+            location = %location,
+            captcha_submitted = captcha_value.is_some(),
+            "JMS 登录表单提交响应"
+        );
 
         // 302 跳转:逐跳跟随重定向链(POST→guard→mfa/luna),直到落到实页面
         if (300..400).contains(&status) && !location.is_empty() {
@@ -767,7 +808,7 @@ impl JmsClient {
     ) -> Result<WebLoginResult, JmsError> {
         let mut location = first_location.to_string();
         for _ in 0..6 {
-            if location.contains("/luna") || location.contains("/ui") {
+            if Self::is_app_entry_location(&location) {
                 if let Some(sid) = self.session_snapshot().session_cookie {
                     return Ok(WebLoginResult::Success { session_id: sid });
                 }
@@ -779,7 +820,7 @@ impl JmsClient {
             // 继续重定向
             if (300..400).contains(&status) {
                 if let Some(loc) = cookies.get("location") {
-                    if loc.contains("/luna") || loc.contains("/ui") {
+                    if Self::is_app_entry_location(loc) {
                         if let Some(sid) = self.session_snapshot().session_cookie {
                             return Ok(WebLoginResult::Success { session_id: sid });
                         }
@@ -790,7 +831,7 @@ impl JmsClient {
             }
 
             // 200:已到实页面(MFA 页 / 登录页),按内容判定
-            if next_url.contains("/luna") || next_url.contains("/ui") {
+            if Self::is_app_entry_location(&next_url) {
                 if let Some(sid) = self.session_snapshot().session_cookie {
                     return Ok(WebLoginResult::Success { session_id: sid });
                 }
@@ -798,6 +839,27 @@ impl JmsClient {
             return Box::pin(self.classify_login_page(&body, otp_code, false)).await;
         }
         Err(JmsError::AuthError("登录重定向次数过多".to_string()))
+    }
+
+    /// 判断 Location/URL 是否指向登录后的应用入口（`/ui/` 或 `/luna/`）。
+    ///
+    /// 不能直接用子串匹配：未认证时服务端会跳回
+    /// `/core/auth/login/?next=/ui/`，其中查询参数也包含 `/ui`，会被误判为登录成功。
+    fn is_app_entry_location(location: &str) -> bool {
+        let rest = if let Some(idx) = location.find("://") {
+            let after_scheme = &location[idx + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash..],
+                None => return false,
+            }
+        } else {
+            location
+        };
+        let path = rest.split(['?', '#']).next().unwrap_or("");
+        path == "/ui"
+            || path.starts_with("/ui/")
+            || path == "/luna"
+            || path.starts_with("/luna/")
     }
 
     /// 根据登录/MFA 页面 HTML 判定下一步(验证码 / MFA / 成功 / 失败)
@@ -833,11 +895,15 @@ impl JmsClient {
             if let Some(code) = otp_code.filter(|s| !s.is_empty()) {
                 return Box::pin(self.submit_mfa(text, code)).await;
             }
-            return Ok(WebLoginResult::MfaRequired);
+            if let Some(ref err) = err_msg {
+                tracing::info!(target: "jms.client", error = %err, "JMS MFA 页返回错误提示");
+            }
+            return Ok(WebLoginResult::MfaRequired { error: err_msg });
         }
 
         // 检查是否有错误信息
         if let Some(ref err) = err_msg {
+            tracing::info!(target: "jms.client", error = %err, "JMS 登录页返回错误提示");
             let err_lower = err.to_lowercase();
             let is_captcha_error = err_lower.contains("验证码")
                 || err_lower.contains("captcha")
@@ -887,8 +953,15 @@ impl JmsClient {
     /// 先 GET MFA 页拿到最新 csrf,再 POST `code`+`mfa_type`。
     pub async fn submit_mfa_code(&mut self, code: &str) -> Result<WebLoginResult, JmsError> {
         let mfa_url = format!("{}/core/auth/login/mfa/", self.base_url);
-        let (_, page, cookies) = self.raw_get(&mfa_url).await?;
+        let (status, page, cookies) = self.raw_get(&mfa_url).await?;
         self.absorb_session_cookies(&cookies);
+        // 会话失效时 MFA 页会 302 回 guard/登录页；此时不能把空响应体当成登录成功
+        if (300..400).contains(&status) {
+            if let Some(location) = cookies.get("location").filter(|s| !s.is_empty()) {
+                let location = location.clone();
+                return self.follow_login_redirects(&location, Some(code)).await;
+            }
+        }
         // 若已被打回登录页/已认证,交给通用判定
         if !page.contains("mfa_type") && !page.contains("mfa-select") {
             return self.classify_login_page(&page, Some(code), false).await;
@@ -963,8 +1036,12 @@ impl JmsClient {
             builder = builder.header("X-CSRFToken", csrf);
         }
         if let Some(sid) = &snapshot.session_cookie {
-            let cookie =
-                Self::build_cookie_header(&snapshot.org_id, sid, snapshot.csrf_token.as_deref());
+            let cookie = Self::build_cookie_header(
+                &snapshot.org_id,
+                sid,
+                snapshot.csrf_token.as_deref(),
+                snapshot.public_key_cookie.as_deref(),
+            );
             builder = builder.header("Cookie", cookie);
         }
         builder = builder.extension(http_client::RedirectPolicy::NoFollow);
@@ -1026,9 +1103,6 @@ impl JmsClient {
             )));
         }
         self.absorb_session_cookies(&cookies);
-        if let Some(pk) = cookies.get("jms_public_key") {
-            self.public_key = Some(pk.clone());
-        }
 
         if let Some(info) = Self::parse_captcha_from_html(&text, &self.base_url) {
             self.last_captcha_key = Some(info.key.clone());
@@ -1107,8 +1181,13 @@ impl JmsClient {
         csrf_token: &str,
     ) -> std::collections::HashMap<String, String> {
         let mut headers = std::collections::HashMap::new();
-        let org_id = self.lock_session().org_id.clone();
-        let cookie_header = Self::build_cookie_header(&org_id, session_id, Some(csrf_token));
+        let snapshot = self.session_snapshot();
+        let cookie_header = Self::build_cookie_header(
+            &snapshot.org_id,
+            session_id,
+            Some(csrf_token),
+            snapshot.public_key_cookie.as_deref(),
+        );
         headers.insert("Cookie".to_string(), cookie_header);
         headers.insert("Referer".to_string(), login_url.to_string());
         headers.insert("X-CSRFToken".to_string(), csrf_token.to_string());
@@ -1156,8 +1235,12 @@ impl JmsClient {
         // 携带当前会话 cookie,否则 guard/MFA 等中间页会判定未认证并打回登录
         let snapshot = self.session_snapshot();
         if let Some(sid) = &snapshot.session_cookie {
-            let cookie =
-                Self::build_cookie_header(&snapshot.org_id, sid, snapshot.csrf_token.as_deref());
+            let cookie = Self::build_cookie_header(
+                &snapshot.org_id,
+                sid,
+                snapshot.csrf_token.as_deref(),
+                snapshot.public_key_cookie.as_deref(),
+            );
             builder = builder.header("Cookie", cookie);
         }
         // 中间跳转页同样不自动跟随,便于逐跳读取 Set-Cookie
@@ -1204,8 +1287,12 @@ impl JmsClient {
             .header("Referer", &login_url);
         let snapshot = self.session_snapshot();
         if let Some(sid) = &snapshot.session_cookie {
-            let cookie =
-                Self::build_cookie_header(&snapshot.org_id, sid, snapshot.csrf_token.as_deref());
+            let cookie = Self::build_cookie_header(
+                &snapshot.org_id,
+                sid,
+                snapshot.csrf_token.as_deref(),
+                snapshot.public_key_cookie.as_deref(),
+            );
             builder = builder.header("Cookie", cookie);
         }
         let request = builder
@@ -1340,35 +1427,103 @@ impl JmsClient {
     /// 从登录页 HTML 中提取错误提示文本
     fn extract_login_error(html: &str) -> Option<String> {
         let patterns = [
-            r#"<div[^>]*class\s*=\s*['"][^'"]*alert[^'"]*['"][^>]*>(.*?)</div>"#,
-            r#"<ul[^>]*class\s*=\s*['"][^'"]*errorlist[^'"]*['"][^>]*>(.*?)</ul>"#,
-            r#"<(?:span|div|p)[^>]*class\s*=\s*['"][^'"]*(?:help-block|invalid-feedback|text-danger|error-message)[^'"]*['"][^>]*>(.*?)</(?:span|div|p)>"#,
+            r#"(?s)<div[^>]*class\s*=\s*['"][^'"]*alert[^'"]*['"][^>]*>(.*?)</div>"#,
+            r#"(?s)<ul[^>]*class\s*=\s*['"][^'"]*errorlist[^'"]*['"][^>]*>(.*?)</ul>"#,
+            r#"(?s)<(?:span|div|p)[^>]*class\s*=\s*['"][^'"]*(?:help-block|invalid-feedback|text-danger|error-message)[^'"]*['"][^>]*>(.*?)</(?:span|div|p)>"#,
         ];
 
         for pattern in patterns {
             if let Ok(re) = regex::Regex::new(pattern) {
-                if let Some(caps) = re.captures(html) {
+                for caps in re.captures_iter(html) {
                     if let Some(m) = caps.get(1) {
-                        let s = m.as_str();
-                        let s = regex::Regex::new(r"<[^>]+>").unwrap().replace_all(s, " ");
-                        let s = s
-                            .replace("&times;", "")
-                            .replace("&nbsp;", " ")
-                            .replace("&quot;", "\"")
-                            .replace("&apos;", "'")
-                            .replace("&lt;", "<")
-                            .replace("&gt;", ">")
-                            .replace("&amp;", "&");
-                        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let trimmed = s.trim().to_string();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed);
+                        if let Some(text) = Self::clean_error_text(m.as_str()) {
+                            return Some(text);
                         }
                     }
                 }
             }
         }
+
+        // JumpServer v4/v5 登录页把凭据错误/账号锁定提示放在
+        // `<div class="login-error red-fonts" role="alert">` 中（alert 只是 role 属性，
+        // class 里没有 alert），旧版正则匹配不到，会导致真实错误被吞掉、页面反复要求验证码。
+        // 注意模板里同时常驻一个 `hidden` 的 `#login-submit-error` 占位节点，必须跳过。
+        if let Ok(re) = regex::Regex::new(
+            r#"(?s)<div\b([^>]*class\s*=\s*['"][^'"]*\blogin-error\b[^'"]*['"][^>]*)>(.*?)</div>"#,
+        ) {
+            let hidden_re = regex::Regex::new(r#"(?:^|\s)hidden(?:\s|=|$)"#).ok();
+            for caps in re.captures_iter(html) {
+                let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let attrs_lower = attrs.to_lowercase();
+                let is_hidden = attrs_lower.contains("login-submit-error")
+                    || hidden_re
+                        .as_ref()
+                        .map(|r| r.is_match(&attrs_lower))
+                        .unwrap_or(false);
+                if is_hidden {
+                    continue;
+                }
+                if let Some(text) =
+                    Self::clean_error_text(caps.get(2).map(|m| m.as_str()).unwrap_or(""))
+                {
+                    return Some(text);
+                }
+            }
+        }
+
+        // JumpServer v3/v4 的 MFA 页（login_mfa.html）错误提示为
+        // `<p class="red-fonts">{{ form.code.errors.as_text }}</p>`，class 中含 red-fonts
+        // 但不含 help-block/alert 等关键字，旧正则匹配不到，导致 OTP 输错后界面无任何提示。
+        // 注意 v4/v5 登录页在 DEMO_MODE 下常驻一条 red-fonts 的演示账号提示，需要跳过。
+        if let Ok(re) = regex::Regex::new(
+            r#"(?s)<(?:span|div|p)\b([^>]*class\s*=\s*['"][^'"]*\bred-fonts\b[^'"]*['"][^>]*)>(.*?)</(?:span|div|p)>"#,
+        ) {
+            let hidden_re = regex::Regex::new(r#"(?:^|\s)hidden(?:\s|=|$)"#).ok();
+            for caps in re.captures_iter(html) {
+                let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let attrs_lower = attrs.to_lowercase();
+                let is_hidden = attrs_lower.contains("login-submit-error")
+                    || hidden_re
+                        .as_ref()
+                        .map(|r| r.is_match(&attrs_lower))
+                        .unwrap_or(false);
+                if is_hidden {
+                    continue;
+                }
+                let Some(text) =
+                    Self::clean_error_text(caps.get(2).map(|m| m.as_str()).unwrap_or(""))
+                else {
+                    continue;
+                };
+                let lower = text.to_lowercase();
+                if lower.contains("username:") && lower.contains("password:") {
+                    continue;
+                }
+                return Some(text);
+            }
+        }
         None
+    }
+
+    /// 去掉 HTML 标签、解码常见实体并压缩空白，返回可展示的错误文本
+    fn clean_error_text(raw: &str) -> Option<String> {
+        let s = regex::Regex::new(r"<[^>]+>").unwrap().replace_all(raw, " ");
+        let s = s
+            .replace("&times;", "")
+            .replace("&nbsp;", " ")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Django `errors.as_text()` 会带前导 `* `，去掉后展示更干净
+        let trimmed = s.trim().trim_start_matches('*').trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 
     /// 从登录页特征推断服务端主版本号。
@@ -1522,7 +1677,10 @@ pub enum WebLoginResult {
         error: Option<String>,
     },
     /// 需要输入 MFA 验证码
-    MfaRequired,
+    MfaRequired {
+        /// 上一次提交的错误提示（如 OTP 验证码错误、mfa_type 不支持）
+        error: Option<String>,
+    },
 }
 
 /// JMS 错误类型
@@ -1677,6 +1835,82 @@ mod tests {
             JmsClient::extract_login_error(errorlist_html),
             Some("验证码错误".to_string())
         );
+    }
+
+    #[test]
+    fn extracts_login_error_from_v5_login_page() {
+        // 真实 v5 凭据错误响应片段：可见的 login-error 节点 + 常驻隐藏的占位节点
+        let html = r#"
+        <div id="login-submit-error" class="login-error red-fonts" role="alert" hidden>
+            Please try again
+            <a class="m-l-sm" href="">Reload</a>
+        </div>
+        <div class="login-error red-fonts" role="alert">
+            <div>The username or password you entered is incorrect, please try again. You have 6 more attempt(s) (the account will be temporarily locked for 30 minutes)</div>
+        </div>
+        "#;
+        assert_eq!(
+            JmsClient::extract_login_error(html),
+            Some(
+                "The username or password you entered is incorrect, please try again. You have 6 more attempt(s) (the account will be temporarily locked for 30 minutes)".to_string()
+            )
+        );
+
+        // 只有隐藏占位节点时不能误报
+        let only_hidden = r#"<div id="login-submit-error" class="login-error red-fonts" role="alert" hidden>Please try again <a href="">Reload</a></div>"#;
+        assert_eq!(JmsClient::extract_login_error(only_hidden), None);
+
+        // v5 验证码错误仍然通过 help-block 暴露，且应被判为验证码错误
+        let captcha_err = r#"<div class="form-group has-error required"></div><div class="help-block">Invalid CAPTCHA</div>"#;
+        assert_eq!(
+            JmsClient::extract_login_error(captcha_err),
+            Some("Invalid CAPTCHA".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_mfa_error_from_v3_v4_mfa_page() {
+        // 官方 v3.10.24 / v4.x 的 login_mfa.html 错误节点（errors.as_text() 带前导 `* `）
+        let mfa_page = r#"
+        <form class="m-t" role="form" method="post" action="">
+            <input type="hidden" name="csrfmiddlewaretoken" value="abc">
+            <p class="red-fonts">* The code is invalid</p>
+            <div class="form-group"><select id="mfa-select" name="mfa_type"></select></div>
+        </form>
+        "#;
+        assert_eq!(
+            JmsClient::extract_login_error(mfa_page),
+            Some("The code is invalid".to_string())
+        );
+
+        // v4/v5 登录页 DEMO_MODE 的演示账号提示不能当成错误
+        let demo_hint = r#"<p class="red-fonts" style='text-align: center;'>Username: demo Password: demo</p>"#;
+        assert_eq!(JmsClient::extract_login_error(demo_hint), None);
+    }
+
+    #[test]
+    fn build_cookie_header_round_trips_public_key_cookie() {
+        let header = JmsClient::build_cookie_header("org", "sid", Some("csrf"), Some("PUBKEY"));
+        assert!(header.contains("jms_public_key=PUBKEY"));
+        assert!(header.contains("jms_sessionid=sid"));
+        assert!(header.contains("jms_csrftoken=csrf"));
+
+        let no_pk = JmsClient::build_cookie_header("org", "sid", None, None);
+        assert!(!no_pk.contains("jms_public_key"));
+    }
+
+    #[test]
+    fn app_entry_location_ignores_login_redirect_query() {
+        assert!(JmsClient::is_app_entry_location("/ui/"));
+        assert!(JmsClient::is_app_entry_location("/luna/?foo=1"));
+        assert!(JmsClient::is_app_entry_location("https://jms.example.com/ui/"));
+        assert!(!JmsClient::is_app_entry_location(
+            "/core/auth/login/?next=/ui/"
+        ));
+        assert!(!JmsClient::is_app_entry_location(
+            "/core/auth/login/guard/?next=/luna/"
+        ));
+        assert!(!JmsClient::is_app_entry_location("/core/auth/login/mfa/"));
     }
 
     fn account(
